@@ -8,7 +8,7 @@ The project aims to bring established traffic-flow research and microscopic simu
 
 Rather than mechanically porting an existing Java framework, the engine reimplements relevant simulation concepts and algorithms using native C++ architecture, with an emphasis on performance, deterministic execution, extensibility and integration flexibility.
 
-> **Development status:** Under active autonomous development. The architecture and capabilities described below represent the project's intended direction; individual features should not be considered implemented until verified in the codebase and tests.
+> **Development status:** Working native core implemented and tested (see "Implemented" below). The simulation core is C++20 with no third-party dependencies: directed lane networks with junctions, roundabouts and pedestrian crossings; IDM/IDM+ car following with LMRS-style relaxation, gap acceptance and lane changing; traffic lights and priority conflicts; six road-user classes; deterministic fixed-step simulation with fidelity levels; and a narrow C ABI for bindings. Left-hand traffic is exercised by the test suite alongside right-hand traffic.
 
 ---
 
@@ -222,7 +222,45 @@ The reference repository is cloned temporarily during autonomous development. It
 
 The core should remain portable and independently buildable.
 
-Specific compilers, dependencies, build-system requirements and supported platform versions will be documented as the implementation stabilises.
+CMake ≥ 3.20 with a C++20 compiler; no third-party dependencies.
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+./build/rdte_scenario   # headless left-hand-traffic junction scenario
+./build/rdte_bench 500 1000
+```
+
+Design documentation: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md),
+[`docs/MODELS.md`](docs/MODELS.md), [`docs/NETWORK.md`](docs/NETWORK.md),
+[`docs/REFERENCE.md`](docs/REFERENCE.md), [`docs/BUILDING.md`](docs/BUILDING.md).
+
+## Implemented
+
+- Directed lane network: nodes, lanes (width, kind, per-class access, speed
+  limits), successors/predecessors, legal neighbours, conflicts, validation.
+- Builders: two-way roads and road chains, four-way junctions with
+  per-movement connectors and auto-detected conflicts, roundabouts,
+  pedestrian crossings. Handedness (left/right) is network configuration.
+- Behaviour: IDM / IDM+ / IDM+multi car following with OTS defaults;
+  dynamic/LMRS/static headway relaxation; relaxed and informed gap
+  acceptance; route/speed/stay-on-slow-lane lane-change incentives with
+  courtesy braking; speed-limit transitions; traffic-light stopping
+  (incl. yellow dilemma rule); yield/stop/all-stop conflict handling with
+  junction-box entry discipline; bus/kombi stops with dwell times.
+- Road users: car, bus, kombi (minibus), truck, motorcycle, bicycle,
+  pedestrian presets with per-class capabilities and lane restrictions.
+- Runtime: deterministic fixed-step simulation (snapshot-based decisions),
+  generators with seeded RNG streams, detectors, statistics, three
+  fidelity levels by distance to a focus point, safety clamp with counters.
+- Integration: C++ API plus a narrow C ABI (`include/rdte/c_api.h`) for
+  future bindings (Godot adapter will use it); optional shared library.
+- Validation: unit + integration test suite (analytic IDM checks,
+  platooning, braking, signals, junctions in both handednesses, turning,
+  roundabouts, pedestrian crossings, merges, lane-change overtaking in
+  both handednesses, fidelity, determinism, C ABI), headless scenario
+  example, and highway/junction benchmarks.
 
 ---
 

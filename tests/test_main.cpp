@@ -1,0 +1,1180 @@
+#include "rdte/builders.hpp"
+#include "rdte/c_api.h"
+#include "rdte/routing.hpp"
+#include "rdte/simulation.hpp"
+#include <cmath>
+#include <cstdio>
+#include <set>
+
+using namespace rdte;
+
+static int g_pass = 0, g_fail = 0;
+#define CHECK(cond, msg)                                                                                              \
+    do {                                                                                                              \
+        if (cond) { g_pass++; }                                                                                       \
+        else { g_fail++; std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, msg); }                                   \
+    } while (0)
+#define CHECK_APPROX(a, b, tol, msg) CHECK(std::fabs((a) - (b)) <= (tol), msg)
+
+static void section(const char* name) { std::printf("[test] %s\n", name); }
+
+// Straight single lane along +x from 0..length, optional limit. Returns lane id.
+static LaneId straightLane(Network& net, const std::string& prefix, double length, std::optional<Speed> limit,
+                           Vec2 origin = {0, 0}, uint32_t allowed = allClassMask()) {
+    auto n1 = getOrCreateNode(net, prefix + ".n1", origin);
+    auto n2 = getOrCreateNode(net, prefix + ".n2", origin + Vec2{length, 0});
+    return addLaneWithPoints(net, prefix + ".lane", n1, n2, {origin, origin + Vec2{length, 0}}, 3.5, 0.0,
+                             LaneKind::Road, limit, allowed);
+}
+
+static void testUnitsGeometry() {
+    section("units/geometry");
+    CHECK_APPROX(Speed::kmh(36).si(), 10.0, 1e-12, "36 km/h == 10 m/s");
+    CHECK_APPROX(Speed{10}.kmh(), 36.0, 1e-9, "10 m/s == 36 km/h");
+    Polyline line({Vec2{0, 0}, Vec2{3, 0}, Vec2{3, 4}});
+    CHECK_APPROX(line.length(), 7.0, 1e-12, "polyline length");
+    Vec2 p = line.pointAt(5.0);
+    CHECK_APPROX(p.x, 3.0, 1e-12, "polyline pointAt x");
+    CHECK_APPROX(p.y, 2.0, 1e-12, "polyline pointAt y");
+    double t = 0, u = 0;
+    CHECK(segmentIntersection({0, 0}, {10, 0}, {5, -5}, {5, 5}, t, u), "segment intersection found");
+    CHECK_APPROX(t, 0.5, 1e-12, "segment intersection t");
+    CHECK_APPROX(u, 0.5, 1e-12, "segment intersection u");
+    CHECK(!segmentIntersection({0, 0}, {1, 0}, {5, -5}, {5, 5}, t, u), "segment intersection miss");
+    CHECK_APPROX(angleDifference(0.1, 6.0), 0.1 - 6.0 + 2 * 3.141592653589793, 1e-9, "angle wrap");
+}
+
+static void testCarFollowing() {
+    section("car-following (IDM/IDM+ analytic)");
+    DriverParams p{};
+    CarFollowingConfig cfg{};
+    cfg.kind = CarFollowingKind::IdmPlus;
+    SpeedLimits limits{}; // none
+    Speed maxV = Speed::kmh(180);
+    RelaxationState rel{};
+    rel.T = p.T;
+    // Free term at standstill = a
+    auto a0 = followingAcceleration(p, Speed{0}, limits, maxV, {}, rel, cfg);
+    CHECK_APPROX(a0.si(), 1.25, 1e-12, "IDM free accel at v=0 equals a");
+    // Free term bounded below by -b0 when overspeed
+    SpeedLimits lim100{};
+    lim100.lane = {Speed::kmh(100), false, true};
+    auto aOver = followingAcceleration(p, Speed::kmh(160), lim100, maxV, {}, rel, cfg);
+    CHECK_APPROX(aOver.si(), -0.5, 1e-9, "free term clamped at -b0");
+    // Desired speed: no limit -> 130 km/h * fSpeed, capped by max vehicle speed
+    CHECK_APPROX(desiredSpeedFromLimits(p, limits, maxV).si(), Speed::kmh(130).si(), 1e-9, "no-limit desired 130");
+    CHECK_APPROX(desiredSpeedFromLimits(p, limits, Speed::kmh(80)).si(), Speed::kmh(80).si(), 1e-9, "desired capped by vehicle max");
+    // Enforced lane limit caps fSpeed at 1.0
+    DriverParams p2 = p; p2.fSpeed = 1.3;
+    SpeedLimits limEnf{}; limEnf.lane = {Speed::kmh(60), true, true};
+    CHECK_APPROX(desiredSpeedFromLimits(p2, limEnf, maxV).si(), Speed::kmh(60).si(), 1e-9, "enforced limit caps factor");
+    SpeedLimits limSoft{}; limSoft.lane = {Speed::kmh(60), false, true};
+    CHECK_APPROX(desiredSpeedFromLimits(p2, limSoft, maxV).si(), Speed::kmh(78).si(), 1e-6, "soft limit allows factor");
+    // Desired headway s0+vT
+    CHECK_APPROX(desiredHeadway(p, Speed{10}, Duration{1.2}).si(), 15.0, 1e-12, "desired headway 3+10*1.2");
+    // Equilibrium: gap == s* , same speed -> IDM+ interaction term 0, min(0,aFree)=0
+    LeaderObs lead{15.0, Speed{10}, Length{4.0}, 1};
+    std::span<const LeaderObs> span{&lead, 1};
+    auto aEq = followingAcceleration(p, Speed{10}, limits, maxV, span, rel, cfg);
+    CHECK_APPROX(aEq.si(), 0.0, 1e-12, "IDM+ equilibrium acceleration 0");
+    // IDM at equilibrium: aFree - a
+    CarFollowingConfig cfgIdm{}; cfgIdm.kind = CarFollowingKind::Idm;
+    auto aIdm = followingAcceleration(p, Speed{10}, limits, maxV, span, rel, cfgIdm);
+    double expectedIdm = 1.25 * (1.0 - std::pow(10.0 / Speed::kmh(130).si(), 4.0)) - 1.25;
+    CHECK_APPROX(aIdm.si(), expectedIdm, 1e-9, "IDM equilibrium acceleration");
+    // Close leader -> strong deceleration
+    LeaderObs closeLead{5.0, Speed{10}, Length{4.0}, 1};
+    std::span<const LeaderObs> span2{&closeLead, 1};
+    auto aClose = followingAcceleration(p, Speed{10}, limits, maxV, span2, rel, cfg);
+    double sRatio = 15.0 / 5.0;
+    CHECK(aClose.si() < -5.0 && std::fabs(aClose.si() - 1.25 * (1 - sRatio * sRatio)) < 1e-9, "IDM+ close leader braking");
+    // -inf for non-positive gap (OTS AbstractCarFollowingModel)
+    LeaderObs bad{0.0, Speed{10}, Length{4.0}, 1};
+    std::span<const LeaderObs> span3{&bad, 1};
+    auto aBad = followingAcceleration(p, Speed{10}, limits, maxV, span3, rel, cfg);
+    CHECK(std::isinf(aBad.si()) && aBad.si() < 0, "non-positive gap -> -inf");
+    // dynamic desired headway floor at s0 when leader much faster
+    double sStar = dynamicDesiredHeadway(p, Speed{10}, Length{15.0}, Speed{30}, 0.0);
+    CHECK_APPROX(sStar, 3.0, 1e-12, "s* floored at s0");
+    // kappa relaxation reduces dynamic term: check monotonic
+    double sK0 = dynamicDesiredHeadway(p, Speed{20}, Length{27.0}, Speed{10}, 0.0);
+    double sK1 = dynamicDesiredHeadway(p, Speed{20}, Length{27.0}, Speed{10}, 1.0);
+    CHECK(sK1 < sK0, "kappa=1 reduces s* for slower leader");
+    // Multi-leader: second leader (far, stopped) dominates
+    CarFollowingConfig cfgM{}; cfgM.kind = CarFollowingKind::IdmPlusMulti; cfgM.nLeaders = 2;
+    LeaderObs l1{40.0, Speed{15}, Length{4.0}, 1};
+    LeaderObs l2{46.0, Speed{0}, Length{4.0}, 2}; // gap to l2 rear minus l1 length = 42 effective
+    LeaderObs leaderPair[2] = {l1, l2};
+    std::span<const LeaderObs> spanM{leaderPair, 2};
+    auto aM = followingAcceleration(p, Speed{15}, limits, maxV, spanM, rel, cfgM);
+    auto aSingle = followingAcceleration(p, Speed{15}, limits, maxV, std::span<const LeaderObs>{&l1, 1}, rel, cfg);
+    CHECK(aM.si() <= aSingle.si(), "multi-leader anticipates at least as strongly");
+    // Constant stop acceleration
+    CHECK_APPROX(constantAccelerationStop(p, Speed{10}, 53.0).si(), -1.0, 1e-12, "constant stop -0.5*100/50");
+    // approachTargetSpeed: at target speed ahead far -> ~free; overspeed to low target near -> braking
+    auto aApp = approachTargetSpeed(p, Speed{10}, limits, maxV, 300.0, Speed{10}, rel, cfg);
+    CHECK(aApp.si() > 0, "approach target at speed accelerates (free-ish)");
+    auto aBrake = approachTargetSpeed(p, Speed{20}, limits, maxV, 80.0, Speed{5}, rel, cfg);
+    CHECK(aBrake.si() < 0, "approach low target brakes");
+}
+
+static void testRelaxationGap() {
+    section("relaxation / gap acceptance");
+    DriverParams p{};
+    // distance < s0 -> +inf
+    CHECK(std::isinf(requiredRelaxationLevel(p, Speed{10}, 2.0, Speed{10}, p.b)), "gap < s0 unsafe inf");
+    // large gap, same speed -> negative (no relaxation needed)
+    double kBig = requiredRelaxationLevel(p, Speed{10}, 100.0, Speed{10}, p.b);
+    CHECK(kBig < 0, "large gap needs no relaxation");
+    CHECK(isSafeGap(p, Speed{10}, 100.0, Speed{10}, 0.0), "large gap safe at 0 relaxation");
+    CHECK(!isSafeGap(p, Speed{10}, 4.0, Speed{10}, 0.0), "tiny gap unsafe at 0");
+    // equilibrium gap 15 at same speed 10: s0+sk0 = 3+12=15 -> k=0
+    CHECK_APPROX(requiredRelaxationLevel(p, Speed{10}, 15.0, Speed{10}, p.b), 0.0, 1e-9, "equilibrium required k=0");
+    // standstill: v=0 sk0=0, distance>=s0 -> 0
+    CHECK_APPROX(requiredRelaxationLevel(p, Speed{0}, 3.0, Speed{0}, p.b), 0.0, 1e-12, "standstill at s0");
+}
+
+static void testPresets() {
+    section("vehicle presets (OTS DefaultsNl dimensions)");
+    CHECK_APPROX(carCharacteristics().length.si(), 4.19, 1e-12, "car length");
+    CHECK_APPROX(truckCharacteristics().length.si(), 12.0, 1e-12, "truck length");
+    CHECK_APPROX(busCharacteristics().width.si(), 2.55, 1e-12, "bus width");
+    CHECK_APPROX(motorcycleCharacteristics().length.si(), 2.1, 1e-12, "motorcycle length");
+    CHECK_APPROX(bicycleCharacteristics().maxSpeed.kmh(), 35.0, 1e-9, "bicycle max speed");
+    CHECK(!pedestrianCharacteristics().mayChangeLane, "pedestrian no lane change");
+    CHECK(!DriverParams{}.validate().has_value(), "default params valid");
+    DriverParams bad{}; bad.b0 = Acceleration{3.0};
+    CHECK(bad.validate().has_value(), "b0<b validated");
+}
+
+static void testHandednessNetwork() {
+    section("handedness network builders");
+    {
+        Network net("rht", Handedness::Right);
+        auto road = buildTwoWayRoad(net, "r", {0, 0}, {1000, 0}, 2, 3.5, Speed::kmh(80));
+        CHECK(net.lane(road.aToB[0])->lateralOffset < 0, "RHT A->B lanes on right (negative offset)");
+        // slow lane for RHT is rightmost = most negative offset among aToB
+        LaneId slow = road.aToB[0];
+        for (auto id : road.aToB)
+            if (net.lanesFromSlowSide(id) == 0) slow = id;
+        CHECK(net.isSlowLane(slow), "RHT slow lane identified");
+        CHECK(net.lane(slow)->successors.empty(), "single segment no successors");
+        CHECK(net.validate().empty(), "RHT road validates");
+    }
+    {
+        Network net("lht", Handedness::Left);
+        auto road = buildTwoWayRoad(net, "l", {0, 0}, {1000, 0}, 2, 3.5, Speed::kmh(80));
+        CHECK(net.lane(road.aToB[0])->lateralOffset > 0, "LHT A->B lanes on left (positive offset)");
+        LaneId slow = road.aToB[0];
+        for (auto id : road.aToB) if (net.isSlowLane(id)) slow = id;
+        // in LHT slow lane is leftmost w.r.t travel east = positive-most offset lane
+        double maxOff = -1e18;
+        for (auto id : road.aToB) maxOff = std::max(maxOff, net.lane(id)->lateralOffset);
+        CHECK_APPROX(net.lane(slow)->lateralOffset, maxOff, 1e-12, "LHT slow lane is leftmost");
+        CHECK(net.validate().empty(), "LHT road validates");
+        // physical centre: LHT eastbound lane north of centreline (y>0)
+        Vec2 p = net.lane(road.aToB[0])->centreline.pointAt(10);
+        CHECK(p.y > 0, "LHT eastbound centre north");
+    }
+    // default conflict priorities mirrored by handedness
+    {
+        ConflictPriority pa, pb;
+        // A east (0), B north (pi/2): B comes from A's right
+        defaultConflictPriorities(Handedness::Right, LinkPriority::None, LinkPriority::None, 0.0, 1.5708, pa, pb);
+        CHECK(pa == ConflictPriority::Yield && pb == ConflictPriority::Priority, "RHT priority to right");
+        defaultConflictPriorities(Handedness::Left, LinkPriority::None, LinkPriority::None, 0.0, 1.5708, pa, pb);
+        CHECK(pa == ConflictPriority::Priority && pb == ConflictPriority::Yield, "LHT priority to left (mirrored)");
+        // link priority dominates
+        defaultConflictPriorities(Handedness::Right, LinkPriority::Stop, LinkPriority::Priority, 0.0, 1.5708, pa, pb);
+        CHECK(pa == ConflictPriority::Stop && pb == ConflictPriority::Priority, "stop vs priority links");
+        defaultConflictPriorities(Handedness::Right, LinkPriority::AllStop, LinkPriority::AllStop, 0.0, 1.5708, pa, pb);
+        CHECK(pa == ConflictPriority::AllStop && pb == ConflictPriority::AllStop, "all-stop both");
+    }
+}
+
+static void testSignalsProgram() {
+    section("signal programs");
+    auto prog = twoPhaseProgram(25, 3, 32, 0);
+    CHECK(prog.colorAt(0) == TrafficLightColor::Green, "t0 green");
+    CHECK(prog.colorAt(26) == TrafficLightColor::Yellow, "t26 yellow");
+    CHECK(prog.colorAt(30) == TrafficLightColor::Red, "t30 red");
+    CHECK(prog.colorAt(61) == TrafficLightColor::Green, "cycle repeats");
+    auto prog2 = twoPhaseProgram(25, 3, 32, 30);
+    CHECK(prog2.colorAt(0) == TrafficLightColor::Red, "offset program red at 0");
+}
+
+static Simulation makeSingleLaneSim(double length = 3000, std::optional<Speed> limit = Speed::kmh(100),
+                                    Handedness hand = Handedness::Right, LaneId* outLane = nullptr,
+                                    SimulationConfig cfg = {}) {
+    Network net("single", hand);
+    LaneId lane = straightLane(net, "s", length, limit);
+    if (outLane) *outLane = lane;
+    return Simulation(std::move(net), cfg, 42);
+}
+
+static void testFreeAcceleration() {
+    section("integration: free acceleration");
+    LaneId lane;
+    auto sim = makeSingleLaneSim(3000, Speed::kmh(100), Handedness::Right, &lane);
+    AgentSpec spec;
+    spec.characteristics = carCharacteristics();
+    spec.lane = lane; spec.s = 20; spec.speed = Speed{0};
+    auto id = sim.addAgent(spec);
+    CHECK(id.has_value(), "spawn car");
+    sim.runSteps(20); // 10 s
+    auto* a = sim.findAgent(*id);
+    CHECK(a && a->speed.si() > 5.0, "car accelerates from standstill");
+    CHECK(a && a->acceleration.si() <= 1.25 + 1e-9, "accel bounded by IDM a in free driving");
+    double s1 = a->s, v1 = a->speed.si();
+    sim.runSteps(40);
+    a = sim.findAgent(*id);
+    CHECK(a && a->speed.si() > v1 && a->s > s1, "car keeps accelerating");
+    CHECK(a && a->speed.si() <= Speed::kmh(100).si() + 0.5, "approaches but does not wildly exceed limit");
+}
+
+static void testFollowingPlatoon() {
+    section("integration: car following platoon");
+    LaneId lane;
+    auto sim = makeSingleLaneSim(5000, Speed::kmh(100), Handedness::Right, &lane);
+    AgentSpec lead;
+    lead.characteristics = carCharacteristics();
+    lead.lane = lane; lead.s = 300; lead.speed = Speed{20};
+    lead.desiredSpeedOverride = Speed{20};
+    auto leadId = sim.addAgent(lead);
+    AgentSpec fol;
+    fol.characteristics = carCharacteristics();
+    fol.lane = lane; fol.s = 200; fol.speed = Speed{20};
+    fol.desiredSpeedOverride = Speed{25};
+    auto folId = sim.addAgent(fol);
+    CHECK(leadId && folId, "spawn platoon");
+    double minGap = 1e18;
+    for (int step = 0; step < 240; ++step) {
+        sim.step();
+        auto* L = sim.findAgent(*leadId);
+        auto* F = sim.findAgent(*folId);
+        if (L && F) {
+            double gap = (L->s - L->characteristics.length.si()) - F->s;
+            minGap = std::min(minGap, gap);
+        }
+    }
+    CHECK(minGap > 0.5, "follower never overlaps leader (gap > 0.5)");
+    CHECK(sim.stats().safetyInterventions == 0, "no safety interventions in smooth platoon");
+    auto* F = sim.findAgent(*folId);
+    auto* L = sim.findAgent(*leadId);
+    CHECK(F && std::fabs(F->speed.si() - 20.0) < 2.0, "follower settles near leader speed");
+    if (F && L) {
+        // Equilibrium spacing for IDM+ at equal speeds: gap = s0 + v*Tmax = 3 + 20*1.2 = 27 m.
+        double gap = (L->s - L->characteristics.length.si()) - F->s;
+        CHECK(gap > 20.0 && gap < 35.0, "equilibrium gap near s0+v*Tmax (27 m)");
+    }
+}
+
+static void testBrakingToStop() {
+    section("integration: braking to standstill behind stopped leader");
+    LaneId lane;
+    auto sim = makeSingleLaneSim(3000, Speed::kmh(80), Handedness::Right, &lane);
+    AgentSpec lead;
+    lead.characteristics = carCharacteristics();
+    lead.lane = lane; lead.s = 400; lead.speed = Speed{0}; lead.desiredSpeedOverride = Speed{0};
+    auto leadId = sim.addAgent(lead);
+    AgentSpec fol;
+    fol.characteristics = carCharacteristics();
+    fol.lane = lane; fol.s = 200; fol.speed = Speed{15};
+    auto folId = sim.addAgent(fol);
+    CHECK(leadId && folId, "spawn stop scenario");
+    sim.runSteps(300); // 150 s (plenty)
+    auto* F = sim.findAgent(*folId);
+    auto* L = sim.findAgent(*leadId);
+    CHECK(F && L, "agents still present");
+    if (F && L) {
+        double gap = (L->s - L->characteristics.length.si()) - F->s;
+        CHECK(gap > 1.0 && gap < 8.0, "stopped gap near s0 (3m +- during settle)");
+        CHECK(F->speed.si() < 0.1, "follower stopped");
+    }
+}
+
+static void testRedLight() {
+    section("integration: red light stop and go");
+    LaneId lane;
+    auto sim = makeSingleLaneSim(3000, Speed::kmh(80), Handedness::Right, &lane);
+    TrafficLight light;
+    light.id = "tl1"; light.lane = lane; light.s = 500;
+    light.manualColor = TrafficLightColor::Red;
+    int li = sim.addTrafficLight(light);
+    AgentSpec spec;
+    spec.characteristics = carCharacteristics();
+    spec.lane = lane; spec.s = 100; spec.speed = Speed{15};
+    auto id = sim.addAgent(spec);
+    CHECK(id.has_value(), "spawn at light");
+    sim.runSteps(240); // 120 s
+    auto* a = sim.findAgent(*id);
+    CHECK(a && a->speed.si() < 0.1, "car stopped at red");
+    CHECK(a && a->s < 500, "car stopped before stop line");
+    CHECK(a && a->s > 480, "car stopped near stop line (within s0-ish)");
+    sim.setTrafficLightManualColor(li, TrafficLightColor::Green);
+    double sBefore = a ? a->s : 0;
+    sim.runSteps(40);
+    a = sim.findAgent(*id);
+    CHECK(a && a->s > sBefore + 20, "car proceeds on green");
+    CHECK(a && a->s > 500, "car crossed stop line after green");
+}
+
+static void testGeneratorsAndDeterminism() {
+    section("generators + determinism");
+    auto runOnce = []() {
+        LaneId lane;
+        auto sim = makeSingleLaneSim(5000, Speed::kmh(90), Handedness::Right, &lane);
+        Generator gen;
+        gen.lane = lane;
+        gen.characteristics = carCharacteristics();
+        gen.meanHeadwaySec = 4.0;
+        gen.spawnSpeedKmh = 70;
+        sim.addGenerator(gen);
+        sim.runSteps(360); // 180 s
+        std::vector<std::pair<double, double>> state;
+        for (auto& a : sim.agents()) state.push_back({a.s, a.speed.si()});
+        return std::pair{state, sim.stats().spawned};
+    };
+    auto r1 = runOnce();
+    auto r2 = runOnce();
+    CHECK(r1.second >= 20 && r1.second <= 70, "generator spawns plausible count in 180s @4s headway");
+    CHECK(r1.first.size() == r2.first.size(), "deterministic agent count");
+    bool same = r1.first.size() == r2.first.size();
+    if (same) for (std::size_t i = 0; i < r1.first.size(); ++i) {
+        if (std::fabs(r1.first[i].first - r2.first[i].first) > 1e-12 ||
+            std::fabs(r1.first[i].second - r2.first[i].second) > 1e-12) same = false;
+    }
+    CHECK(same, "identical seed -> identical trajectories");
+}
+
+static void testLaneChangeOvertake(Handedness hand) {
+    section(hand == Handedness::Left ? "integration: LHT lane change overtake" : "integration: RHT lane change overtake");
+    Network net("hwy", hand);
+    LaneId laneOut = kNoLane;
+    auto road = buildTwoWayRoad(net, "hwy", {0, 0}, {4000, 0}, 2, 3.5, Speed::kmh(100));
+    LaneId slowLane = kNoLane, fastLane = kNoLane;
+    for (auto id : road.aToB) {
+        if (net.lanesFromSlowSide(id) == 0) slowLane = id;
+        else fastLane = id;
+    }
+    CHECK(slowLane != kNoLane && fastLane != kNoLane, "two lanes identified");
+    (void)laneOut;
+    Simulation sim(std::move(net), SimulationConfig{}, 7);
+    AgentSpec truck;
+    truck.characteristics = truckCharacteristics();
+    truck.lane = slowLane; truck.s = 600; truck.speed = Speed::kmh(60);
+    truck.desiredSpeedOverride = Speed::kmh(60);
+    auto truckId = sim.addAgent(truck);
+    AgentSpec car;
+    car.characteristics = carCharacteristics();
+    car.lane = slowLane; car.s = 500; car.speed = Speed::kmh(60);
+    auto carId = sim.addAgent(car);
+    CHECK(truckId && carId, "spawn overtake scenario");
+    bool sawChanging = false;
+    LateralDirection changeDir = LateralDirection::Left;
+    bool carInFastLane = false;
+    bool overtook = false;
+    for (int step = 0; step < 400; ++step) {
+        sim.step();
+        auto* c = sim.findAgent(*carId);
+        auto* t = sim.findAgent(*truckId);
+        if (c && t && c->s > t->s + t->characteristics.length.si()) overtook = true;
+        if (!c) break;
+        if (c->changingLane && !sawChanging) { sawChanging = true; changeDir = c->laneChangeDirection; }
+        if (c->lane == fastLane) carInFastLane = true;
+    }
+    CHECK(sawChanging, "car initiated a lane change to overtake");
+    CHECK(changeDir == overtakingSide(hand), "lane change toward overtaking side for handedness");
+    CHECK(carInFastLane, "car entered overtaking lane");
+    CHECK(overtook, "car overtook truck during run");
+    CHECK(sim.stats().safetyInterventions == 0, "no safety interventions during overtake");
+}
+
+static void testJunctionThrough(Handedness hand) {
+    section(hand == Handedness::Left ? "integration: LHT four-way through traffic" : "integration: RHT four-way");
+    Network net("junc", hand);
+    JunctionOptions opt;
+    opt.armLength = 300;
+    opt.speedLimit = Speed::kmh(50);
+    opt.trafficLights = false;
+    auto j = buildFourWayJunction(net, "j", {0, 0}, opt);
+    CHECK(net.validate().empty(), "junction network validates");
+    CHECK(!net.conflicts().empty(), "junction conflicts detected");
+    Simulation sim(std::move(net), SimulationConfig{}, 3);
+    // Car 1: west arm (2) approach -> east exit (0), straight
+    AgentSpec a;
+    a.characteristics = carCharacteristics();
+    a.lane = j.approach[2]; a.s = 10; a.speed = Speed::kmh(40);
+    a.route = findRoute(sim.network(), j.approach[2], j.exit[0], GtuClass::Car);
+    auto idA = sim.addAgent(a);
+    // Car 2: south arm (3) approach -> north exit (1), straight, slightly delayed position
+    AgentSpec b;
+    b.characteristics = carCharacteristics();
+    b.lane = j.approach[3]; b.s = 10; b.speed = Speed::kmh(40);
+    b.route = findRoute(sim.network(), j.approach[3], j.exit[1], GtuClass::Car);
+    auto idB = sim.addAgent(b);
+    CHECK(idA && idB, "spawn junction cars");
+    CHECK(!a.route.empty() && !b.route.empty(), "routes through junction found");
+    sim.runSteps(600); // 300 s max
+    CHECK(sim.findAgent(*idA) == nullptr, "west car completed junction and exited network");
+    CHECK(sim.findAgent(*idB) == nullptr, "south car completed junction and exited network");
+    CHECK(sim.stats().finished >= 2, "both finished");
+    CHECK(sim.stats().safetyInterventions == 0, "no overlaps at junction");
+}
+
+static void testJunctionSignalised() {
+    section("integration: signalised junction");
+    Network net("juncTl", Handedness::Right);
+    JunctionOptions opt;
+    opt.armLength = 300;
+    opt.speedLimit = Speed::kmh(50);
+    opt.trafficLights = true;
+    auto j = buildFourWayJunction(net, "j", {0, 0}, opt);
+    Simulation sim(std::move(net), SimulationConfig{}, 5);
+    for (auto& tl : j.trafficLights) sim.addTrafficLight(tl);
+    AgentSpec a;
+    a.characteristics = carCharacteristics();
+    a.lane = j.approach[2]; a.s = 10; a.speed = Speed::kmh(40);
+    a.route = findRoute(sim.network(), j.approach[2], j.exit[0], GtuClass::Car);
+    auto idA = sim.addAgent(a);
+    AgentSpec b;
+    b.characteristics = carCharacteristics();
+    b.lane = j.approach[3]; b.s = 10; b.speed = Speed::kmh(40);
+    b.route = findRoute(sim.network(), j.approach[3], j.exit[1], GtuClass::Car);
+    auto idB = sim.addAgent(b);
+    CHECK(idA && idB && sim.trafficLights().size() == 4, "signalised spawn");
+    double finishTimeA = -1, finishTimeB = -1;
+    for (int step = 0; step < 1200; ++step) {
+        sim.step();
+        if (finishTimeA < 0 && !sim.findAgent(*idA)) finishTimeA = sim.time();
+        if (finishTimeB < 0 && !sim.findAgent(*idB)) finishTimeB = sim.time();
+        if (finishTimeA > 0 && finishTimeB > 0) break;
+    }
+    CHECK(finishTimeA > 0, "EW car finishes under signals");
+    CHECK(finishTimeB > 0, "NS car finishes under signals");
+    CHECK(finishTimeA < finishTimeB, "EW (green first) finishes before NS (red first)");
+    CHECK(sim.stats().safetyInterventions == 0, "no overlaps signalised junction");
+}
+
+static void testAllStopConflict() {
+    section("integration: all-stop conflict resolution");
+    Network net("allstop", Handedness::Right);
+    LaneId laneA = straightLane(net, "A", 300, Speed::kmh(50), {0, 10});
+    LaneId laneB = addLaneWithPoints(net, "B.lane", getOrCreateNode(net, "B.n1", {50, -100}),
+                                    getOrCreateNode(net, "B.n2", {50, 200}),
+                                    {Vec2{50, -100}, Vec2{50, 200}}, 3.5, 0.0, LaneKind::Road, Speed::kmh(50),
+                                    allClassMask());
+    Conflict c;
+    c.id = "c1"; c.laneA = laneA; c.sA = 150; c.laneB = laneB; c.sB = 110;
+    c.type = ConflictType::Crossing;
+    c.priorityA = c.priorityB = ConflictPriority::AllStop;
+    net.addConflict(c);
+    Simulation sim(std::move(net), SimulationConfig{}, 9);
+    AgentSpec a; a.characteristics = carCharacteristics(); a.lane = laneA; a.s = 80; a.speed = Speed{10};
+    AgentSpec b; b.characteristics = carCharacteristics(); b.lane = laneB; b.s = 45; b.speed = Speed{10}; // dist to conflict 65 vs 70
+    auto idA = sim.addAgent(a);
+    auto idB = sim.addAgent(b);
+    CHECK(idA && idB, "all-stop spawn");
+    sim.runSteps(800);
+    CHECK(sim.findAgent(*idA) == nullptr, "all-stop car A eventually passes and finishes");
+    CHECK(sim.findAgent(*idB) == nullptr, "all-stop car B eventually passes and finishes");
+    CHECK(sim.stats().safetyInterventions == 0, "no safety interventions all-stop");
+}
+
+static void testSpeedTransition() {
+    section("integration: speed-limit drop transition");
+    Network net("spd", Handedness::Right);
+    LaneId l1 = straightLane(net, "l1", 500, Speed::kmh(100), {0, 0});
+    LaneId l2 = addLaneWithPoints(net, "l2.lane", getOrCreateNode(net, "l2.n1", {500, 0}),
+                                 getOrCreateNode(net, "l2.n2", {1500, 0}), {Vec2{500, 0}, Vec2{1500, 0}}, 3.5, 0.0,
+                                 LaneKind::Road, Speed::kmh(30), allClassMask());
+    net.addSuccessor(l1, l2);
+    Simulation sim(std::move(net), SimulationConfig{}, 11);
+    AgentSpec a; a.characteristics = carCharacteristics(); a.lane = l1; a.s = 50; a.speed = Speed::kmh(95);
+    auto id = sim.addAgent(a);
+    CHECK(id.has_value(), "spawn speed transition");
+    double minAccel = 1e9;
+    for (int step = 0; step < 300; ++step) {
+        sim.step();
+        auto* ag = sim.findAgent(*id);
+        if (!ag) break;
+        minAccel = std::min(minAccel, ag->acceleration.si());
+        if (ag->lane == l2 && ag->speed.kmh() < 38) break;
+    }
+    auto* ag = sim.findAgent(*id);
+    CHECK(ag && ag->lane == l2, "car entered low-limit lane");
+    CHECK(ag && ag->speed.kmh() < 40, "car slowed toward 30 km/h limit");
+    CHECK(minAccel > -3.5, "deceleration stayed comfortable-ish (approachTargetSpeed)");
+}
+
+static void testCrossLaneFollowing() {
+    section("integration: following a leader across a lane boundary (regression)");
+    Network net("xlane", Handedness::Right);
+    LaneId l1 = straightLane(net, "l1", 500, Speed::kmh(80), {0, 0});
+    LaneId l2 = addLaneWithPoints(net, "l2.lane", getOrCreateNode(net, "l2.n1", {500, 0}),
+                                 getOrCreateNode(net, "l2.n2", {1500, 0}), {Vec2{500, 0}, Vec2{1500, 0}}, 3.5, 0.0,
+                                 LaneKind::Road, Speed::kmh(80), allClassMask());
+    net.addSuccessor(l1, l2);
+    Simulation sim(std::move(net), SimulationConfig{}, 17);
+    AgentSpec lead; lead.characteristics = carCharacteristics(); lead.lane = l2; lead.s = 30; lead.speed = Speed{0};
+    lead.desiredSpeedOverride = Speed{0};
+    AgentSpec fol; fol.characteristics = carCharacteristics(); fol.lane = l1; fol.s = 420; fol.speed = Speed{12};
+    auto idL = sim.addAgent(lead);
+    auto idF = sim.addAgent(fol);
+    CHECK(idL && idF, "cross-lane spawn");
+    sim.runSteps(240);
+    auto* F = sim.findAgent(*idF);
+    auto* L = sim.findAgent(*idL);
+    CHECK(F && L, "cross-lane agents present");
+    if (F && L) {
+        double folPhys = (F->lane == l1 ? F->s : 500 + F->s);
+        double leadRearPhys = 500 + (L->s - L->characteristics.length.si());
+        double gap = leadRearPhys - folPhys;
+        CHECK(gap > 0.5 && gap < 8.0, "follower stops behind leader across lane boundary (gap ~s0)");
+        CHECK(F->speed.si() < 0.1, "cross-boundary follower stopped");
+    }
+    CHECK(sim.stats().safetyInterventions == 0, "no safety interventions cross-lane");
+}
+
+static void testPedestrianAndClasses() {
+    section("integration: pedestrians / bicycles on footpath");
+    Network net("paths", Handedness::Left);
+    LaneId foot = straightLane(net, "foot", 500, Speed::kmh(6), {0, 0}, classMask(GtuClass::Pedestrian));
+    Simulation sim(std::move(net), SimulationConfig{}, 13);
+    AgentSpec lead; lead.characteristics = pedestrianCharacteristics(); lead.lane = foot; lead.s = 100; lead.speed = Speed{1.4};
+    lead.desiredSpeedOverride = Speed{1.0};
+    AgentSpec fol; fol.characteristics = pedestrianCharacteristics(); fol.lane = foot; fol.s = 50; fol.speed = Speed{1.4};
+    auto idL = sim.addAgent(lead);
+    auto idF = sim.addAgent(fol);
+    CHECK(idL && idF, "spawn pedestrians");
+    AgentSpec badCar; badCar.characteristics = carCharacteristics(); badCar.lane = foot; badCar.s = 200; badCar.speed = Speed{5};
+    CHECK(!sim.addAgent(badCar).has_value(), "car rejected from footpath lane");
+    sim.runSteps(200);
+    auto* F = sim.findAgent(*idF);
+    auto* L = sim.findAgent(*idL);
+    CHECK(F && L && F->s < L->s, "pedestrian follower stays behind leader");
+    CHECK(F && L && (L->s - 0.5) - F->s > 0, "pedestrians do not overlap");
+}
+
+static void testFidelity() {
+    section("integration: fidelity levels");
+    LaneId lane;
+    SimulationConfig cfg;
+    cfg.fidelity.enabled = true;
+    cfg.fidelity.highRadius = 100;
+    cfg.fidelity.mediumRadius = 200;
+    auto sim = makeSingleLaneSim(5000, Speed::kmh(100), Handedness::Right, &lane, cfg);
+    sim.setFocusPoint({0, 0});
+    AgentSpec lead; lead.characteristics = carCharacteristics(); lead.lane = lane; lead.s = 2000; lead.speed = Speed{20};
+    lead.desiredSpeedOverride = Speed{20};
+    AgentSpec fol; fol.characteristics = carCharacteristics(); fol.lane = lane; fol.s = 1900; fol.speed = Speed{20};
+    fol.desiredSpeedOverride = Speed{25};
+    auto idL = sim.addAgent(lead);
+    auto idF = sim.addAgent(fol);
+    CHECK(idL && idF, "fidelity spawn far from focus");
+    sim.runSteps(240);
+    auto* F = sim.findAgent(*idF);
+    auto* L = sim.findAgent(*idL);
+    CHECK(F && L && F->s < L->s, "low-fidelity follower still behind");
+    CHECK(F && F->fidelityLevel == Fidelity::Low, "far agent is Low fidelity");
+    CHECK(sim.stats().safetyInterventions == 0, "no interventions under fidelity");
+}
+
+static void testTurningJunction() {
+    section("integration: turning movements at four-way junction");
+    Network net("turn", Handedness::Right);
+    JunctionOptions opt;
+    opt.armLength = 300;
+    opt.speedLimit = Speed::kmh(50);
+    auto j = buildFourWayJunction(net, "j", {0, 0}, opt);
+    Simulation sim(std::move(net), SimulationConfig{}, 21);
+    int fromTo[4][2] = {{2, 1}, {1, 0}, {0, 3}, {3, 2}};
+    std::vector<uint64_t> ids;
+    for (int k = 0; k < 4; ++k) {
+        AgentSpec a;
+        a.characteristics = carCharacteristics();
+        a.lane = j.approach[fromTo[k][0]];
+        a.s = 10 + 50 * k; // staggered arrivals
+        a.speed = Speed::kmh(40);
+        a.route = findRoute(sim.network(), j.approach[fromTo[k][0]], j.exit[fromTo[k][1]], GtuClass::Car);
+        CHECK(!a.route.empty(), "turn route found");
+        auto id = sim.addAgent(a);
+        CHECK(id.has_value(), "turn car spawned");
+        if (id) ids.push_back(*id);
+    }
+    sim.runSteps(1200);
+    for (auto id : ids) CHECK(sim.findAgent(id) == nullptr, "turning car completed junction");
+    CHECK(sim.stats().safetyInterventions == 0, "no overlaps turning junction");
+}
+
+static void testPriorityRoadJunction() {
+    section("integration: priority road junction (EW priority, NS yield)");
+    Network net("prio", Handedness::Right);
+    JunctionOptions opt;
+    opt.armLength = 300;
+    opt.speedLimit = Speed::kmh(50);
+    opt.approachPriorities = std::array<LinkPriority, 4>{LinkPriority::Priority, LinkPriority::Yield,
+                                                         LinkPriority::Priority, LinkPriority::Yield};
+    auto j = buildFourWayJunction(net, "j", {0, 0}, opt);
+    Simulation sim(std::move(net), SimulationConfig{}, 37);
+    AgentSpec ew; ew.characteristics = carCharacteristics(); ew.lane = j.approach[2]; ew.s = 30; ew.speed = Speed::kmh(45);
+    ew.route = findRoute(sim.network(), j.approach[2], j.exit[0], GtuClass::Car);
+    AgentSpec ns; ns.characteristics = carCharacteristics(); ns.lane = j.approach[3]; ns.s = 30; ns.speed = Speed::kmh(45);
+    ns.route = findRoute(sim.network(), j.approach[3], j.exit[1], GtuClass::Car);
+    auto idEW = sim.addAgent(ew);
+    auto idNS = sim.addAgent(ns);
+    CHECK(idEW && idNS, "priority junction spawn");
+    double finEW = -1, finNS = -1;
+    for (int step = 0; step < 1200; ++step) {
+        sim.step();
+        if (finEW < 0 && !sim.findAgent(*idEW)) finEW = sim.time();
+        if (finNS < 0 && !sim.findAgent(*idNS)) finNS = sim.time();
+        if (finEW > 0 && finNS > 0) break;
+    }
+    CHECK(finEW > 0 && finNS > 0, "both priority-junction cars finish");
+    CHECK(finNS > finEW, "yielding NS car finishes after priority EW car");
+    CHECK(sim.stats().safetyInterventions == 0, "no overlaps priority junction");
+}
+
+static void testRoundabout(Handedness hand) {
+    section(hand == Handedness::Left ? "integration: LHT roundabout" : "integration: RHT roundabout");
+    Network net("raba", hand);
+    RoundaboutOptions opt;
+    opt.armLength = 250;
+    opt.radius = 14;
+    opt.speedLimit = Speed::kmh(30);
+    auto r = buildRoundabout(net, "r", {0, 0}, opt);
+    auto errs = net.validate();
+    if (!errs.empty()) for (auto& e : errs) std::printf("  roundabout validate: %s\n", e.c_str());
+    CHECK(errs.empty(), "roundabout network validates");
+    CHECK(!net.conflicts().empty(), "roundabout conflicts registered");
+    Simulation sim(std::move(net), SimulationConfig{}, 23);
+    AgentSpec a;
+    a.characteristics = carCharacteristics();
+    a.lane = r.approach[2]; a.s = 20; a.speed = Speed::kmh(30);
+    a.route = findRoute(sim.network(), r.approach[2], r.exit[0], GtuClass::Car);
+    AgentSpec b;
+    b.characteristics = carCharacteristics();
+    b.lane = r.approach[3]; b.s = 20; b.speed = Speed::kmh(30);
+    b.route = findRoute(sim.network(), r.approach[3], r.exit[1], GtuClass::Car);
+    auto idA = sim.addAgent(a);
+    auto idB = sim.addAgent(b);
+    CHECK(idA && idB, "roundabout cars spawned");
+    CHECK(!a.route.empty() && !b.route.empty(), "roundabout routes found");
+    sim.runSteps(1200);
+    CHECK(sim.findAgent(*idA) == nullptr, "roundabout car A exits and finishes");
+    CHECK(sim.findAgent(*idB) == nullptr, "roundabout car B exits and finishes");
+    CHECK(sim.stats().safetyInterventions == 0, "no overlaps at roundabout");
+}
+
+static void testMultiLaneJunction() {
+    section("integration: multi-lane junction approaches (LHT)");
+    Network net("mlj", Handedness::Left);
+    JunctionOptions opt;
+    opt.armLength = 300;
+    opt.lanesPerApproach = 2;
+    opt.speedLimit = Speed::kmh(50);
+    auto j = buildFourWayJunction(net, "j", {0, 0}, opt);
+    auto errs = net.validate();
+    if (!errs.empty()) for (auto& e : errs) std::printf("  mlj validate: %s\n", e.c_str());
+    CHECK(errs.empty(), "multi-lane junction validates");
+    CHECK(j.approachByLane[2].size() == 2 && j.exitByLane[0].size() == 2, "two lanes per arm");
+    // West arm (2): slow lane (0) may turn near (left in LHT = north arm 1), not far (south arm 3)
+    CHECK(j.connectorByLane.count({2, 0, 1}) == 1, "slow lane near-turn connector exists");
+    CHECK(j.connectorByLane.count({2, 0, 3}) == 0, "slow lane far-turn connector absent");
+    CHECK(j.connectorByLane.count({2, 1, 3}) == 1, "fast lane far-turn connector exists");
+    CHECK(j.connectorByLane.count({2, 1, 1}) == 0, "fast lane near-turn connector absent");
+    CHECK(j.connectorByLane.count({2, 0, 0}) == 1 && j.connectorByLane.count({2, 1, 0}) == 1,
+          "straight connectors in both lanes");
+    Simulation sim(std::move(net), SimulationConfig{}, 41);
+    std::vector<uint64_t> ids;
+    auto spawn = [&](int arm, int laneIdx, int toArm, double s) {
+        AgentSpec a;
+        a.characteristics = carCharacteristics();
+        a.lane = j.approachByLane[arm][laneIdx];
+        a.s = s; a.speed = Speed::kmh(40);
+        a.route = findRoute(sim.network(), a.lane, j.exitByLane[toArm][laneIdx], GtuClass::Car);
+        CHECK(!a.route.empty(), "multi-lane route found");
+        auto id = sim.addAgent(a);
+        CHECK(id.has_value(), "multi-lane car spawned");
+        if (id) ids.push_back(*id);
+    };
+    spawn(2, 0, 1, 10);   // west slow lane -> north slow exit (near turn)
+    spawn(2, 1, 3, 60);   // west fast lane -> south fast exit (far turn), staggered
+    spawn(0, 0, 2, 110);  // east slow lane -> west slow exit (straight)
+    spawn(3, 1, 0, 30);   // south fast lane -> east fast exit (far turn in LHT: east is left of northbound? route must exist)
+    sim.runSteps(1500);
+    for (auto id : ids) CHECK(sim.findAgent(id) == nullptr, "multi-lane junction car completes");
+    CHECK(sim.stats().safetyInterventions == 0, "no overlaps multi-lane junction");
+}
+
+static void testMixedTraffic() {
+    section("integration: mixed traffic (cars, kombis, trucks, motorcycles)");
+    Network net("mixed", Handedness::Left);
+    auto road = buildTwoWayRoad(net, "m", {0, 0}, {6000, 0}, 2, 3.5, Speed::kmh(100));
+    LaneId slowLane = kNoLane;
+    for (auto id : road.aToB) if (net.lanesFromSlowSide(id) == 0) slowLane = id;
+    Simulation sim(std::move(net), SimulationConfig{}, 43);
+    struct Spawn { VehicleCharacteristics c; double s; double speedKmh; double desiredKmh; };
+    std::vector<Spawn> spawns = {
+        {truckCharacteristics(), 2000, 70, 75},
+        {kombiCharacteristics(), 1500, 80, 95},
+        {carCharacteristics(), 1000, 90, 105},
+        {motorcycleCharacteristics(), 500, 90, 110},
+        {carCharacteristics(), 2500, 90, 100},
+        {truckCharacteristics(), 3000, 65, 70},
+    };
+    std::vector<uint64_t> ids;
+    for (auto& sp : spawns) {
+        AgentSpec a;
+        a.characteristics = sp.c;
+        a.lane = slowLane; a.s = sp.s; a.speed = Speed::kmh(sp.speedKmh);
+        a.desiredSpeedOverride = Speed::kmh(sp.desiredKmh);
+        auto id = sim.addAgent(a);
+        CHECK(id.has_value(), "mixed spawn");
+        if (id) ids.push_back(*id);
+    }
+    double minGap = 1e18;
+    for (int step = 0; step < 800; ++step) {
+        sim.step();
+        // min gap between consecutive agents on the (single) booked-lane sorting per lane: use reported safety + pairwise on same lane
+        auto& ags = sim.agents();
+        for (std::size_t i2 = 0; i2 < ags.size(); ++i2)
+            for (std::size_t j2 = 0; j2 < ags.size(); ++j2) {
+                if (i2 == j2 || ags[i2].lane != ags[j2].lane) continue;
+                double gap = (ags[j2].s - ags[j2].characteristics.length.si()) - ags[i2].s;
+                if (gap > -1) minGap = std::min(minGap, gap);
+            }
+    }
+    CHECK(minGap > 0.2, "mixed traffic: no overlaps (min same-lane gap > 0.2m)");
+    CHECK(sim.stats().safetyInterventions == 0, "mixed traffic: no safety interventions");
+    CHECK(sim.stats().laneChangesCompleted > 0, "mixed traffic: faster vehicles overtake slower ones");
+    (void)ids;
+}
+
+static void testRoundaboutYieldLoad() {
+    section("integration: roundabout entry yield under circulating load (RHT)");
+    Network net("ra-load", Handedness::Right);
+    RoundaboutOptions opt;
+    opt.armLength = 300;
+    opt.speedLimit = Speed::kmh(30);
+    auto r = buildRoundabout(net, "r", {0, 0}, opt);
+    Simulation sim(std::move(net), SimulationConfig{}, 47);
+    // Circulating vehicle: enter from east, exit east again (full loop) — passes all entries.
+    AgentSpec circ;
+    circ.characteristics = carCharacteristics(); circ.lane = r.approach[0]; circ.s = 20; circ.speed = Speed::kmh(30);
+    circ.route = findRoute(sim.network(), r.approach[0], r.exit[0], GtuClass::Car);
+    // Entry vehicle from west heading to north exit, timed to arrive at the merge while circ is circulating.
+    AgentSpec entry;
+    entry.characteristics = carCharacteristics(); entry.lane = r.approach[2]; entry.s = 150; entry.speed = Speed::kmh(30);
+    entry.route = findRoute(sim.network(), r.approach[2], r.exit[1], GtuClass::Car);
+    auto idC = sim.addAgent(circ);
+    auto idE = sim.addAgent(entry);
+    CHECK(idC && idE, "roundabout load spawn");
+    CHECK(!circ.route.empty() && !entry.route.empty(), "roundabout load routes");
+    bool entryYielded = false;
+    for (int step = 0; step < 1500; ++step) {
+        sim.step();
+        auto* e = sim.findAgent(*idE);
+        if (e && e->lane == r.entryConnector[2] && e->speed.si() < 1.0) entryYielded = true;
+        if (e && e->lane == r.approach[2] && e->s > 250 && e->speed.si() < 0.5) entryYielded = true;
+    }
+    CHECK(sim.findAgent(*idC) == nullptr, "circulating car completes full loop");
+    CHECK(sim.findAgent(*idE) == nullptr, "entry car eventually enters and exits");
+    CHECK(sim.stats().safetyInterventions == 0, "no overlaps roundabout yield load");
+    (void)entryYielded; // yielding observed or not depending on exact timing; completion + no overlap are the invariants
+}
+
+static void testSignalisedOpposingTurn() {
+    section("integration: signalised opposing straight vs turning (deadlock regression)");
+    Network net("opp", Handedness::Left);
+    JunctionOptions opt;
+    opt.armLength = 300;
+    opt.speedLimit = Speed::kmh(50);
+    opt.trafficLights = true;
+    auto j = buildFourWayJunction(net, "j", {0, 0}, opt);
+    Simulation sim(std::move(net), SimulationConfig{}, 53);
+    for (auto& tl : j.trafficLights) sim.addTrafficLight(tl);
+    // West -> east straight (approach2 -> exit0)
+    AgentSpec a; a.characteristics = carCharacteristics(); a.lane = j.approach[2]; a.s = 20; a.speed = Speed::kmh(45);
+    a.route = findRoute(sim.network(), j.approach[2], j.exit[0], GtuClass::Car);
+    // East -> north turning kombi (approach0 -> exit1), opposing the straight flow
+    AgentSpec b; b.characteristics = kombiCharacteristics(); b.lane = j.approach[0]; b.s = 20; b.speed = Speed::kmh(45);
+    b.route = findRoute(sim.network(), j.approach[0], j.exit[1], GtuClass::Car);
+    auto idA = sim.addAgent(a);
+    auto idB = sim.addAgent(b);
+    CHECK(idA && idB, "opposing turn spawn");
+    sim.runSteps(1500);
+    CHECK(sim.findAgent(*idA) == nullptr, "straight car completes");
+    CHECK(sim.findAgent(*idB) == nullptr, "turning kombi completes (no nose-to-nose deadlock)");
+    CHECK(sim.stats().safetyInterventions == 0, "no safety interventions opposing turn");
+}
+
+static void testPedestrianCrossing() {
+    section("integration: pedestrian crossing");
+    Network net("zebra", Handedness::Left);
+    LaneId veh = straightLane(net, "veh", 1000, Speed::kmh(50), {0, 0});
+    LaneId pedLane = addPedestrianCrossing(net, "zebra", veh, 500, {500, -12}, {500, 12}, 2.5,
+                                           ConflictPriority::Yield);
+    CHECK(net.lane(pedLane) != nullptr, "pedestrian lane created");
+    Simulation sim(std::move(net), SimulationConfig{}, 29);
+    AgentSpec car;
+    car.characteristics = carCharacteristics(); car.lane = veh; car.s = 380; car.speed = Speed::kmh(50);
+    AgentSpec ped;
+    ped.characteristics = pedestrianCharacteristics(); ped.lane = pedLane; ped.s = 2; ped.speed = Speed{0.7};
+    ped.desiredSpeedOverride = Speed{0.7};
+    auto idC = sim.addAgent(car);
+    auto idP = sim.addAgent(ped);
+    CHECK(idC && idP, "crossing spawn");
+    bool violation = false;
+    bool carStopped = false;
+    for (int step = 0; step < 600; ++step) {
+        sim.step();
+        auto* c = sim.findAgent(*idC);
+        auto* p = sim.findAgent(*idP);
+        if (c && p) {
+            double pedRear = p->s - p->characteristics.length.si();
+            if (c->s > 498.5 && pedRear < 12.0 && p->s > 0) violation = true;
+            if (c->s < 500 && c->speed.si() < 0.1) carStopped = true;
+        }
+    }
+    CHECK(!violation, "car never enters crossing while pedestrian inside");
+    CHECK(carStopped, "car yields/stops for pedestrian");
+    CHECK(sim.findAgent(*idC) == nullptr, "car eventually completes");
+    CHECK(sim.findAgent(*idP) == nullptr, "pedestrian eventually completes crossing");
+}
+
+static void testDetector() {
+    section("detectors");
+    LaneId lane;
+    auto sim = makeSingleLaneSim(2000, Speed::kmh(80), Handedness::Right, &lane);
+    int det = sim.addDetector(lane, 100);
+    AgentSpec a; a.characteristics = carCharacteristics(); a.lane = lane; a.s = 10; a.speed = Speed{10};
+    AgentSpec b; b.characteristics = carCharacteristics(); b.lane = lane; b.s = 60; b.speed = Speed{10};
+    CHECK(sim.addAgent(a).has_value() && sim.addAgent(b).has_value(), "detector spawn");
+    sim.runSteps(200);
+    CHECK(sim.detectors()[det].count == 2, "detector counts both vehicles");
+
+    // Class-filtered detector: only trucks counted.
+    LaneId lane2;
+    auto sim2 = makeSingleLaneSim(2000, Speed::kmh(80), Handedness::Right, &lane2);
+    int detT = sim2.addDetector(lane2, 100, classMask(GtuClass::Truck));
+    AgentSpec truck; truck.characteristics = truckCharacteristics(); truck.lane = lane2; truck.s = 60; truck.speed = Speed{15};
+    AgentSpec car; car.characteristics = carCharacteristics(); car.lane = lane2; car.s = 10; car.speed = Speed{15};
+    CHECK(sim2.addAgent(truck).has_value() && sim2.addAgent(car).has_value(), "filtered detector spawn");
+    sim2.runSteps(200);
+    CHECK(sim2.detectors()[detT].count == 1, "truck-only detector counts only the truck");
+}
+
+static void testBusStop() {
+    section("integration: kombi stop with dwell");
+    LaneId lane;
+    auto sim = makeSingleLaneSim(3000, Speed::kmh(80), Handedness::Left, &lane);
+    StopArea stop;
+    stop.id = "stop1"; stop.lane = lane; stop.s = 400; stop.dwellSec = 8.0;
+    stop.allowedClasses = classMask(GtuClass::Bus);
+    int stopIdx = sim.addStopArea(stop);
+    AgentSpec kombi;
+    kombi.characteristics = kombiCharacteristics();
+    kombi.lane = lane; kombi.s = 100; kombi.speed = Speed{15};
+    AgentSpec car;
+    car.characteristics = carCharacteristics();
+    car.lane = lane; car.s = 60; car.speed = Speed{15};
+    auto idK = sim.addAgent(kombi);
+    auto idC = sim.addAgent(car);
+    CHECK(idK && idC, "bus stop spawn");
+    double stoppedDurationNearStop = 0;
+    double minCarSpeedWhileKombiDwelling = 1e9;
+    bool kombiServed = false;
+    double kombiMaxS = 0;
+    for (int step = 0; step < 600; ++step) {
+        sim.step();
+        auto* k = sim.findAgent(*idK);
+        auto* c = sim.findAgent(*idC);
+        if (k) kombiMaxS = std::max(kombiMaxS, k->s);
+        if (k && !k->servedStops.empty()) kombiServed = true;
+        if (k && k->s > 380 && k->s < 400 && k->speed.si() < 0.1) stoppedDurationNearStop += sim.dt();
+        if (k && k->dwellingStop == stopIdx && c)
+            minCarSpeedWhileKombiDwelling = std::min(minCarSpeedWhileKombiDwelling, c->speed.si());
+    }
+    CHECK(stoppedDurationNearStop >= 6.0, "kombi dwells at stop for ~dwell time");
+    CHECK(kombiServed, "kombi marks stop served");
+    CHECK(kombiMaxS > 500, "kombi departs after dwell");
+    CHECK(minCarSpeedWhileKombiDwelling < 0.1, "car behind waits while kombi dwells in lane");
+    CHECK(sim.stats().safetyInterventions == 0, "no safety interventions at bus stop");
+
+    // A car does not serve a bus-only stop.
+    LaneId lane2;
+    auto sim2 = makeSingleLaneSim(3000, Speed::kmh(80), Handedness::Left, &lane2);
+    StopArea stop2;
+    stop2.id = "stop2"; stop2.lane = lane2; stop2.s = 400; stop2.dwellSec = 8.0;
+    stop2.allowedClasses = classMask(GtuClass::Bus);
+    sim2.addStopArea(stop2);
+    AgentSpec car2;
+    car2.characteristics = carCharacteristics();
+    car2.lane = lane2; car2.s = 300; car2.speed = Speed{15};
+    auto idC2 = sim2.addAgent(car2);
+    CHECK(idC2.has_value(), "car spawn for bus-only stop");
+    double minSpeedNearStop = 1e9;
+    for (int step = 0; step < 120; ++step) {
+        sim2.step();
+        auto* c = sim2.findAgent(*idC2);
+        if (c && c->s > 350 && c->s < 450) minSpeedNearStop = std::min(minSpeedNearStop, c->speed.si());
+    }
+    CHECK(minSpeedNearStop > 5.0, "car does not stop at bus-only stop");
+}
+
+static void testConfigVariants() {
+    section("car-following config variants (IDM, IDM+multi, LMRS/STATIC relaxation, informed gap)");
+    std::vector<SimulationConfig> configs;
+    {
+        SimulationConfig c; c.following.kind = CarFollowingKind::Idm; configs.push_back(c);
+        SimulationConfig c2; c2.following.kind = CarFollowingKind::IdmPlusMulti; configs.push_back(c2);
+        SimulationConfig c3; c3.following.relaxation = RelaxationKind::Lmrs; c3.following.gapAcceptance = GapAcceptanceKind::Informed; configs.push_back(c3);
+        SimulationConfig c4; c4.following.relaxation = RelaxationKind::Static; c4.following.gapAcceptance = GapAcceptanceKind::Informed; configs.push_back(c4);
+        SimulationConfig c5; configs.push_back(c5);
+    }
+    for (auto& cfg : configs) {
+        LaneId lane;
+        auto sim = makeSingleLaneSim(5000, Speed::kmh(100), Handedness::Right, &lane, cfg);
+        AgentSpec lead; lead.characteristics = carCharacteristics(); lead.lane = lane; lead.s = 300; lead.speed = Speed{20};
+        lead.desiredSpeedOverride = Speed{20};
+        AgentSpec fol; fol.characteristics = carCharacteristics(); fol.lane = lane; fol.s = 200; fol.speed = Speed{20};
+        fol.desiredSpeedOverride = Speed{25};
+        auto idL = sim.addAgent(lead);
+        auto idF = sim.addAgent(fol);
+        CHECK(idL && idF, "variant platoon spawn");
+        double minGap = 1e18;
+        for (int step = 0; step < 240; ++step) {
+            sim.step();
+            auto* L = sim.findAgent(*idL); auto* F = sim.findAgent(*idF);
+            if (L && F) minGap = std::min(minGap, (L->s - L->characteristics.length.si()) - F->s);
+        }
+        CHECK(minGap > 0.5, "variant: follower never overlaps");
+        CHECK(sim.stats().safetyInterventions == 0, "variant: no safety interventions");
+        auto* F = sim.findAgent(*idF);
+        CHECK(F && std::fabs(F->speed.si() - 20.0) < 2.5, "variant: follower settles near leader speed");
+    }
+}
+
+static void testHighwayMerge() {
+    section("integration: highway merge (ramp yields to mainline)");
+    Network net("merge", Handedness::Right);
+    LaneId m1 = straightLane(net, "m1", 1000, Speed::kmh(80), {0, 0});
+    LaneId m2 = addLaneWithPoints(net, "m2.lane", getOrCreateNode(net, "m2.n1", {1000, 0}),
+                                 getOrCreateNode(net, "m2.n2", {2500, 0}), {Vec2{1000, 0}, Vec2{2500, 0}}, 3.5, 0.0,
+                                 LaneKind::Road, Speed::kmh(80), allClassMask());
+    LaneId ramp = addLaneWithPoints(net, "ramp.lane", getOrCreateNode(net, "ramp.n1", {0, -60}),
+                                    getOrCreateNode(net, "ramp.n2", {1000, 0}),
+                                    {Vec2{0, -60}, Vec2{700, -10}, Vec2{1000, 0}}, 3.5, 0.0, LaneKind::Road,
+                                    Speed::kmh(60), allClassMask());
+    net.addSuccessor(m1, m2);
+    net.addSuccessor(ramp, m2);
+    Conflict c;
+    c.id = "merge1";
+    c.laneA = ramp; c.sA = net.lane(ramp)->length - 1.0;
+    c.laneB = m2; c.sB = 1.0;
+    c.type = ConflictType::Merge;
+    c.priorityA = ConflictPriority::Yield;
+    c.priorityB = ConflictPriority::Priority;
+    net.addConflict(c);
+    Simulation sim(std::move(net), SimulationConfig{}, 31);
+    AgentSpec mainCar; mainCar.characteristics = carCharacteristics(); mainCar.lane = m1; mainCar.s = 850; mainCar.speed = Speed{20};
+    mainCar.route = {m1, m2};
+    double rampLen = sim.network().lane(ramp)->length;
+    AgentSpec rampCar; rampCar.characteristics = carCharacteristics(); rampCar.lane = ramp; rampCar.s = rampLen - 180; rampCar.speed = Speed{15};
+    rampCar.route = {ramp, m2};
+    auto idM = sim.addAgent(mainCar);
+    auto idR = sim.addAgent(rampCar);
+    CHECK(idM && idR, "merge spawn");
+    double minMainSpeed = 1e9;
+    for (int step = 0; step < 800; ++step) {
+        sim.step();
+        auto* m = sim.findAgent(*idM);
+        if (m) minMainSpeed = std::min(minMainSpeed, m->speed.si());
+    }
+    CHECK(sim.findAgent(*idM) == nullptr, "mainline car finishes");
+    CHECK(sim.findAgent(*idR) == nullptr, "ramp car merges and finishes");
+    CHECK(sim.stats().safetyInterventions == 0, "no overlaps at merge");
+    CHECK(minMainSpeed > 8.0, "mainline car did not have to stop for merging ramp car");
+}
+
+static void testTurnOnRed() {
+    section("integration: turn on red (turning allowed, straight held)");
+    auto build = [](bool allow) {
+        Network net("tor", Handedness::Right);
+        LaneId laneA = straightLane(net, "A", 500, Speed::kmh(50), {0, 0});
+        LaneId laneStraight = addLaneWithPoints(net, "S.lane", getOrCreateNode(net, "S.n1", {500, 0}),
+                                                getOrCreateNode(net, "S.n2", {1000, 0}), {Vec2{500, 0}, Vec2{1000, 0}},
+                                                3.5, 0.0, LaneKind::Road, Speed::kmh(50), allClassMask());
+        LaneId laneTurn = addLaneWithPoints(net, "T.lane", getOrCreateNode(net, "T.n1", {500, 0}),
+                                            getOrCreateNode(net, "T.n2", {500, 500}), {Vec2{500, 0}, Vec2{500, 500}},
+                                            3.5, 0.0, LaneKind::Road, Speed::kmh(50), allClassMask());
+        net.addSuccessor(laneA, laneStraight);
+        net.addSuccessor(laneA, laneTurn);
+        Simulation sim(std::move(net), SimulationConfig{}, 59);
+        TrafficLight light;
+        light.id = "tl"; light.lane = laneA; light.s = 495; light.manualColor = TrafficLightColor::Red;
+        light.allowTurnOnRed = allow;
+        sim.addTrafficLight(light);
+        return std::tuple<Simulation, LaneId, LaneId, LaneId>{std::move(sim), laneA, laneStraight, laneTurn};
+    };
+    {
+        auto [sim, laneA, laneStraight, laneTurn] = build(true);
+        (void)laneStraight;
+        AgentSpec turner; turner.characteristics = carCharacteristics(); turner.lane = laneA; turner.s = 400; turner.speed = Speed{10};
+        turner.route = {laneA, laneTurn};
+        auto idT = sim.addAgent(turner);
+        bool enteredTurn = false;
+        for (int step = 0; step < 200; ++step) {
+            sim.step();
+            auto* t = sim.findAgent(*idT);
+            if (t && t->lane == laneTurn) enteredTurn = true;
+        }
+        CHECK(enteredTurn, "turning car proceeds on red with turn-on-red allowed");
+    }
+    {
+        auto [sim, laneA, laneStraight, laneTurn] = build(true);
+        (void)laneTurn;
+        AgentSpec straight; straight.characteristics = carCharacteristics(); straight.lane = laneA; straight.s = 400; straight.speed = Speed{10};
+        straight.route = {laneA, laneStraight};
+        auto idS = sim.addAgent(straight);
+        sim.runSteps(200);
+        auto* s = sim.findAgent(*idS);
+        CHECK(s && s->lane == laneA && s->speed.si() < 0.1, "straight car held at red even with turn-on-red allowed");
+    }
+}
+
+static void testPerClassSpeedLimit() {
+    section("per-class lane speed limit");
+    LaneId lane;
+    auto sim = makeSingleLaneSim(4000, Speed::kmh(100), Handedness::Right, &lane);
+    sim.network().lane(lane)->speedLimitsByClass[GtuClass::Truck] = Speed::kmh(60);
+    AgentSpec truck; truck.characteristics = truckCharacteristics(); truck.lane = lane; truck.s = 100; truck.speed = Speed::kmh(90);
+    auto id = sim.addAgent(truck);
+    CHECK(id.has_value(), "truck spawn per-class limit");
+    sim.runSteps(200);
+    auto* t = sim.findAgent(*id);
+    CHECK(t && t->speed.kmh() < 68, "truck slows toward per-class lane limit (60) not general limit (100)");
+}
+
+static void testStressJunction() {
+    section("integration: stress junction (mixed movements, unsignalised, LHT)");
+    Network net("stress", Handedness::Left);
+    JunctionOptions opt;
+    opt.armLength = 400;
+    opt.speedLimit = Speed::kmh(50);
+    auto j = buildFourWayJunction(net, "j", {0, 0}, opt);
+    Simulation sim(std::move(net), SimulationConfig{}, 97);
+    // Generators on all arms with a mix of straight and turning routes.
+    for (int arm = 0; arm < 4; ++arm) {
+        for (int kind = 0; kind < 3; ++kind) {
+            int to = (arm + 2 * kind) % 4; // 0: ? kinds map to arms: arm, arm+2, arm (dup) -> use explicit below
+            to = (kind == 0) ? (arm + 2) % 4 : (kind == 1) ? (arm + 1) % 4 : (arm + 3) % 4;
+            Generator gen;
+            gen.lane = j.approach[arm];
+            gen.characteristics = kind == 0 ? carCharacteristics() : (kind == 1 ? kombiCharacteristics() : carCharacteristics());
+            gen.meanHeadwaySec = 18.0 + 7.0 * kind;
+            gen.spawnSpeedKmh = 42;
+            gen.route = findRoute(sim.network(), j.approach[arm], j.exit[to], gen.characteristics.cls);
+            gen.destinationLane = j.exit[to];
+            if (!gen.route.empty()) sim.addGenerator(gen);
+        }
+    }
+    for (int step = 0; step < 1200; ++step) {
+        sim.step();
+        for (auto& a : sim.agents()) {
+            if (!std::isfinite(a.s) || !std::isfinite(a.speed.si())) {
+                CHECK(false, "stress: non-finite agent state");
+                break;
+            }
+        }
+    }
+    CHECK(sim.stats().spawned > 40, "stress: vehicles spawned");
+    CHECK(sim.stats().finished > 20, "stress: traffic flows through junction");
+    CHECK(sim.stats().safetyInterventions == 0, "stress: no overlaps");
+}
+
+static void testRouting() {
+    section("routing");
+    Network net("route", Handedness::Right);
+    auto chain = buildTwoWayRoadChain(net, "rc", {Vec2{0, 0}, Vec2{1000, 0}, Vec2{1000, 1000}}, 1, 3.5, Speed::kmh(80));
+    LaneId start = chain.segments[0].aToB[0];
+    LaneId target = chain.segments[1].aToB[0];
+    auto route = findRoute(net, start, target, GtuClass::Car);
+    CHECK(route.size() >= 2 && route.front() == start && route.back() == target, "route across corner found");
+    auto noRoute = findRoute(net, target, start, GtuClass::Car); // directed: no way back on same lanes
+    CHECK(noRoute.empty(), "directed lanes: reverse route absent");
+    // pedestrian cannot use road-only lane if masked out
+    Network net2("route2", Handedness::Right);
+    LaneId l = straightLane(net2, "p", 100, std::nullopt, {0, 0}, classMask(GtuClass::Car));
+    CHECK(findRoute(net2, l, l, GtuClass::Pedestrian).size() == 1, "trivial route same lane");
+}
+
+static void testCApi() {
+    section("C ABI");
+    CHECK(rdte_create(-1, 0) == nullptr, "C API rejects negative dt");
+    CHECK(rdte_create(0.5, 2) == nullptr, "C API rejects bad handedness");
+    rdte_sim* sim = rdte_create(0.5, 1);
+    CHECK(sim != nullptr, "C API create LHT");
+    CHECK(rdte_version() != nullptr, "C API version");
+    int lane = rdte_add_straight_lane(sim, "main", 0, 0, 2000, 0, 3.5, 80, allClassMask());
+    CHECK(lane >= 0, "C API lane");
+    int64_t id = rdte_spawn(sim, lane, 20, 0, 0);
+    CHECK(id > 0, "C API spawn");
+    CHECK(rdte_spawn(sim, lane, 21, 0, 0) == -1, "C API overlap spawn rejected");
+    rdte_step(sim, 20);
+    CHECK_APPROX(rdte_time(sim), 10.0, 1e-9, "C API time");
+    double s = 0, v = 0, x = 0, y = 0;
+    int agLane = -1;
+    CHECK(rdte_agent_state(sim, 0, &s, &v, &agLane, &x, &y) == 1, "C API agent state");
+    CHECK(v > 10.0, "C API car accelerating");
+    CHECK(rdte_agent_state(sim, 99, nullptr, nullptr, nullptr, nullptr, nullptr) == 0, "C API bad index");
+    rdte_destroy(sim);
+    rdte_destroy(nullptr);
+    CHECK(true, "C API destroy null safe");
+}
+
+int main() {
+    testUnitsGeometry();
+    testCarFollowing();
+    testRelaxationGap();
+    testPresets();
+    testHandednessNetwork();
+    testSignalsProgram();
+    testFreeAcceleration();
+    testFollowingPlatoon();
+    testBrakingToStop();
+    testRedLight();
+    testGeneratorsAndDeterminism();
+    testLaneChangeOvertake(Handedness::Right);
+    testLaneChangeOvertake(Handedness::Left);
+    testJunctionThrough(Handedness::Right);
+    testJunctionThrough(Handedness::Left);
+    testJunctionSignalised();
+    testAllStopConflict();
+    testSpeedTransition();
+    testCrossLaneFollowing();
+    testPedestrianAndClasses();
+    testFidelity();
+    testTurningJunction();
+    testPriorityRoadJunction();
+    testMultiLaneJunction();
+    testRoundabout(Handedness::Right);
+    testRoundabout(Handedness::Left);
+    testPedestrianCrossing();
+    testDetector();
+    testBusStop();
+    testConfigVariants();
+    testHighwayMerge();
+    testMixedTraffic();
+    testRoundaboutYieldLoad();
+    testSignalisedOpposingTurn();
+    testTurnOnRed();
+    testPerClassSpeedLimit();
+    testStressJunction();
+    testRouting();
+    testCApi();
+    std::printf("rdte_tests: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

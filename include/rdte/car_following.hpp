@@ -1,0 +1,255 @@
+#pragma once
+#include "driver_params.hpp"
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <span>
+
+namespace rdte {
+
+// ---- Speed limits (mirrors OTS SpeedLimit / SpeedLimits records) ----
+struct SpeedLimitInfo {
+    Speed speed{};
+    bool enforced = false;
+    bool present = false;
+};
+struct SpeedLimits {
+    SpeedLimitInfo lane{};
+    SpeedLimitInfo gtuType{};
+};
+
+// Observed leader for car-following. distance = net gap (ego front bumper to
+// leader rear bumper) along the perceived path; must be > 0 for the models
+// below (callers guarantee; a non-positive first gap yields -inf, as in OTS).
+struct LeaderObs {
+    double distance = 0.0; // m, net gap
+    Speed speed{};
+    Length length{0.0};
+    uint64_t id = 0;
+};
+
+enum class CarFollowingKind { Idm, IdmPlus, IdmPlusMulti };
+enum class RelaxationKind { Dynamic, Lmrs, Static };
+enum class GapAcceptanceKind { Informed, Relaxed };
+
+struct CarFollowingConfig {
+    CarFollowingKind kind = CarFollowingKind::IdmPlus;
+    RelaxationKind relaxation = RelaxationKind::Dynamic;
+    GapAcceptanceKind gapAcceptance = GapAcceptanceKind::Relaxed;
+    int nLeaders = 2;       // for IdmPlusMulti
+    double defaultNoLimitSpeedKmh = 130.0; // OTS NO_SPEED_LIMIT_SPEED
+};
+
+// OTS AbstractIdm.IdmDesiredSpeedModel: min of lane and GTU-type limits
+// (factor capped at 1.0 when enforced), else fSpeed * 130 km/h; always
+// capped by max vehicle speed.
+inline Speed desiredSpeedFromLimits(const DriverParams& p, const SpeedLimits& limits, Speed maxVehicleSpeed,
+                                    double noLimitKmh = 130.0) {
+    std::optional<Speed> speed;
+    if (limits.lane.present) {
+        double f = p.fSpeed;
+        if (limits.lane.enforced && f > 1.0) f = 1.0;
+        speed = limits.lane.speed * f;
+    }
+    if (limits.gtuType.present) {
+        double f = p.fSpeedGtu;
+        if (limits.gtuType.enforced && f > 1.0) f = 1.0;
+        Speed s = limits.gtuType.speed * f;
+        speed = speed ? minSpeed(*speed, s) : s;
+    }
+    // NOTE (documented deviation from OTS AbstractIdm as written): OTS falls
+    // through to the no-limit default when a GTU-type limit is present, which
+    // ignores the lane limit (masked in OTS defaults because maxVehicleSpeed
+    // equals the type limit for trucks). RDTE uses the intended semantics:
+    // the minimum of all applicable limits, capped by max vehicle speed.
+    if (speed) {
+        return minSpeed(maxVehicleSpeed, *speed);
+    }
+    return minSpeed(maxVehicleSpeed, Speed::kmh(noLimitKmh) * p.fSpeed);
+}
+
+// OTS IdmDesiredHeadwayModel: s0 + v*T (using the *effective* T, which may
+// have been relaxed).
+inline Length desiredHeadway(const DriverParams& p, Speed speed, Duration effectiveT) {
+    return Length{p.s0.si() + speed.si() * effectiveT.si()};
+}
+
+// OTS AbstractIdm.dynamicHeadwayTerm (with kappa relaxation of dv sensitivity).
+inline double dynamicHeadwayTerm(const DriverParams& p, Speed ego, Speed leader, double kappa) {
+    double dv = ego.si() - leader.si();
+    double v2 = dv < 0.0 ? ego.si() : (1.0 - kappa) * ego.si() + kappa * dv;
+    return v2 * dv / (2.0 * std::sqrt(p.a.si() * p.b.si()));
+}
+// OTS AbstractIdm.dynamicDesiredHeadway: max(s0, s0dyn) where s* floored at s0.
+inline double dynamicDesiredHeadway(const DriverParams& p, Speed ego, Length desiredHeadwayLen, Speed leader,
+                                    double kappa, Duration effectiveTdummy = {}) {
+    (void)effectiveTdummy;
+    double sStar = desiredHeadwayLen.si() + dynamicHeadwayTerm(p, ego, leader, kappa);
+    return std::max(sStar, p.s0.si());
+}
+
+// Effective (T,kappa) used by car following given an agent's relaxation state.
+struct RelaxationState {
+    double kappa = 0.0;          // current kappa (Dynamic)
+    Duration T{1.2};             // current T (Dynamic/Lmrs/Static claimed value)
+    bool initialized = false;
+    uint64_t leaderId = 0;
+};
+
+// OTS Relaxation.DYNAMIC.requiredRelaxationLevel, transcribed faithfully.
+// Returns unbounded level: <=0 no relaxation needed, >1 (incl. +inf) unsafe.
+inline double requiredRelaxationLevel(const DriverParams& p, Speed followerSpeed, double distanceToLeader,
+                                      Speed leaderSpeed, Acceleration b) {
+    double s0 = p.s0.si();
+    if (distanceToLeader < s0) return std::numeric_limits<double>::infinity();
+    double tMax = p.Tmax.si();
+    double v = followerSpeed.si();
+    double dv = v - leaderSpeed.si();
+    double b2 = 2.0 * b.si();
+    double sk0 = v * tMax + v * dv / b2;
+    double sk1 = (dv < 0.0 ? v : dv) * dv / b2;
+    double possible = sk0 - sk1;
+    if (possible > 0.0) return (s0 + sk0 - distanceToLeader) / possible;
+    return (s0 + sk0 <= distanceToLeader) ? 0.0 : std::numeric_limits<double>::infinity();
+}
+inline bool isSafeGap(const DriverParams& p, Speed followerSpeed, double leaderDistance, Speed leaderSpeed,
+                      double relaxation) {
+    double k = std::clamp(relaxation, 0.0, 1.0);
+    return requiredRelaxationLevel(p, followerSpeed, leaderDistance, leaderSpeed, p.b) <= k;
+}
+
+// Interpolation of T under headway relaxation kinds (OTS HeadwayRelaxation).
+inline Duration interpolatedHeadway(const DriverParams& p, RelaxationKind kind, double relaxation) {
+    double rel = std::clamp(relaxation, 0.0, 1.0);
+    if (kind == RelaxationKind::Lmrs) {
+        return Duration{rel * p.Tmin.si() + (1.0 - rel) * p.Tmax.si()};
+    }
+    // Dynamic setRelaxation and Static both use (1-rel)*Tmax for T.
+    return Duration{(1.0 - rel) * p.Tmax.si()};
+}
+
+// IDM free term, limited below by -b0 (OTS AbstractIdm.followingAcceleration).
+inline Acceleration idmFreeTerm(const DriverParams& p, Speed speed, Speed desired) {
+    // Zero desired speed (e.g. a held/stopped vehicle): remain stopped, or
+    // decelerate gently to a stop if moving. (Limit of the IDM free term.)
+    if (desired.si() <= 1e-9) {
+        return Acceleration{speed.si() <= 1e-12 ? 0.0 : -p.b0.si()};
+    }
+    double aFree = p.a.si() * (1.0 - std::pow(speed.si() / desired.si(), p.delta));
+    aFree = std::max(aFree, -p.b0.si());
+    return Acceleration{aFree};
+}
+
+// Full following acceleration with explicit desired speed/headway and leaders
+// sorted closest-first. Effective T/kappa passed in (relaxation applied by caller).
+inline Acceleration followingAccelerationEx(const DriverParams& p, Speed speed, Speed desiredSpeed,
+                                            Duration effectiveT, double kappa,
+                                            std::span<const LeaderObs> leaders, const CarFollowingConfig& cfg) {
+    if (!leaders.empty() && leaders[0].distance <= 0.0) {
+        return Acceleration{-std::numeric_limits<double>::infinity()};
+    }
+    Acceleration aFree = idmFreeTerm(p, speed, desiredSpeed);
+    if (leaders.empty()) return aFree;
+    Length desiredHeadwayLen = desiredHeadway(p, speed, effectiveT);
+    const LeaderObs& leader = leaders[0];
+    if (cfg.kind == CarFollowingKind::IdmPlusMulti) {
+        double aIntMulti = std::numeric_limits<double>::infinity();
+        double cumulLengths = 0.0;
+        int n = std::max(1, cfg.nLeaders);
+        for (std::size_t i = 0; i < leaders.size() && static_cast<int>(i) < n; ++i) {
+            double mult = static_cast<double>(i + 1);
+            Length dh{desiredHeadwayLen.si() * mult};
+            double effDist = leaders[i].distance - cumulLengths;
+            if (effDist <= 0) { aIntMulti = -std::numeric_limits<double>::infinity(); break; }
+            double sRatio = dynamicDesiredHeadway(p, speed, dh, leaders[i].speed, kappa) / effDist;
+            double aInt = p.a.si() * (1.0 - sRatio * sRatio);
+            aIntMulti = std::min(aIntMulti, aInt);
+            cumulLengths += leaders[i].length.si();
+        }
+        return Acceleration{aIntMulti < aFree.si() ? aIntMulti : aFree.si()};
+    }
+    double sRatio = dynamicDesiredHeadway(p, speed, desiredHeadwayLen, leader.speed, kappa) / leader.distance;
+    if (cfg.kind == CarFollowingKind::Idm) {
+        return Acceleration{aFree.si() - p.a.si() * sRatio * sRatio};
+    }
+    // IdmPlus
+    double aInt = p.a.si() * (1.0 - sRatio * sRatio);
+    return Acceleration{aInt < aFree.si() ? aInt : aFree.si()};
+}
+
+// Convenience: following acceleration deriving desired speed/headway from limits
+// and the agent's relaxation state.
+inline Acceleration followingAcceleration(const DriverParams& p, Speed speed, const SpeedLimits& limits,
+                                          Speed maxVehicleSpeed, std::span<const LeaderObs> leaders,
+                                          const RelaxationState& rel, const CarFollowingConfig& cfg) {
+    Speed desired = desiredSpeedFromLimits(p, limits, maxVehicleSpeed, cfg.defaultNoLimitSpeedKmh);
+    double kappa = (cfg.relaxation == RelaxationKind::Dynamic) ? rel.kappa : p.kappa;
+    Duration effT = rel.initialized ? rel.T : p.T;
+    // For Lmrs/Static modes the claimed T is rel.T as well (set on init/relax).
+    return followingAccelerationEx(p, speed, desired, effT, kappa, leaders, cfg);
+}
+inline Acceleration followSingleLeader(const DriverParams& p, Speed speed, const SpeedLimits& limits,
+                                       Speed maxVehicleSpeed, double distance, Speed leaderSpeed,
+                                       const RelaxationState& rel, const CarFollowingConfig& cfg) {
+    LeaderObs lead{distance, leaderSpeed, Length{0}, 0};
+    std::span<const LeaderObs> span{&lead, 1};
+    return followingAcceleration(p, speed, limits, maxVehicleSpeed, span, rel, cfg);
+}
+// Synchronization acceleration (OTS LmrsUtil.synchronizationAcceleration):
+// relaxed T only, kappa excluded (0) for Dynamic.
+inline Acceleration synchronizationAcceleration(const DriverParams& p, Speed speed, const SpeedLimits& limits,
+                                                Speed maxVehicleSpeed, double distance, Speed leaderSpeed,
+                                                double relaxation, const CarFollowingConfig& cfg) {
+    Duration tRel = interpolatedHeadway(p, cfg.relaxation, relaxation);
+    double kappa = 0.0;
+    Speed desired = desiredSpeedFromLimits(p, limits, maxVehicleSpeed, cfg.defaultNoLimitSpeedKmh);
+    LeaderObs lead{distance, leaderSpeed, Length{0}, 0};
+    std::span<const LeaderObs> span{&lead, 1};
+    // Use single-leader IDM+ semantics regardless of multi-leader setting.
+    CarFollowingConfig single = cfg;
+    if (single.kind == CarFollowingKind::IdmPlusMulti) single.kind = CarFollowingKind::IdmPlus;
+    return followingAccelerationEx(p, speed, desired, tRel, kappa, span, single);
+}
+// Stop at a stationary object at net distance (OTS CarFollowingUtil.stop).
+inline Acceleration stopAcceleration(const DriverParams& p, Speed speed, const SpeedLimits& limits,
+                                     Speed maxVehicleSpeed, double distance, const RelaxationState& rel,
+                                     const CarFollowingConfig& cfg) {
+    return followSingleLeader(p, speed, limits, maxVehicleSpeed, distance, Speed{0}, rel, cfg);
+}
+// OTS CarFollowingUtil.approachTargetSpeed: virtual vehicle at targetSpeed^2/v
+// placed one equilibrium headway beyond the location.
+inline Acceleration approachTargetSpeed(const DriverParams& p, Speed speed, const SpeedLimits& limits,
+                                        Speed maxVehicleSpeed, double distance, Speed targetSpeed,
+                                        const RelaxationState& rel, const CarFollowingConfig& cfg) {
+    if (distance < 0 || targetSpeed.si() < 0) return Acceleration{0};
+    Speed virtualSpeed = speed.si() > 0 ? Speed{targetSpeed.si() * targetSpeed.si() / speed.si()}
+                                        : Speed{std::numeric_limits<double>::max()};
+    Duration effT = rel.initialized ? rel.T : p.T;
+    Length headwayAtVirtual = desiredHeadway(p, virtualSpeed, effT);
+    double virtualDistance = distance + headwayAtVirtual.si();
+    LeaderObs lead{virtualDistance, virtualSpeed, Length{0}, 0};
+    std::span<const LeaderObs> span{&lead, 1};
+    Speed desired = desiredSpeedFromLimits(p, limits, maxVehicleSpeed, cfg.defaultNoLimitSpeedKmh);
+    double kappa = (cfg.relaxation == RelaxationKind::Dynamic) ? rel.kappa : p.kappa;
+    return followingAccelerationEx(p, speed, desired, effT, kappa, span, cfg);
+}
+// OTS constantAccelerationStop: -0.5 v^2 / (distance - s0)
+inline Acceleration constantAccelerationStop(const DriverParams& p, Speed speed, double distance) {
+    double denom = distance - p.s0.si();
+    if (denom <= 1e-9) return Acceleration{-std::numeric_limits<double>::infinity()};
+    return Acceleration{-0.5 * speed.si() * speed.si() / denom};
+}
+
+// Bounded by vehicle capability (OTS VehicleModel.MINMAX).
+inline Acceleration boundAcceleration(Acceleration a, Acceleration maxAccel, Acceleration minAccel) {
+    if (a.si() > maxAccel.si()) return maxAccel;
+    if (a.si() < minAccel.si()) return minAccel;
+    return a;
+}
+// OTS VehicleModel default braking-light rule.
+inline bool brakingLightsOn(Speed speed, Acceleration a) {
+    double threshold = (speed.si() < 6.9444444 ? 0.0 : -0.2) - 0.15 - 0.00025 * speed.si() * speed.si();
+    return a.si() < threshold;
+}
+
+} // namespace rdte
