@@ -78,11 +78,11 @@ jobs:
 
           Build a production-oriented, reusable native C++ traffic simulation engine, using the locally cloned OpenTrafficSim (OTS) source as a technical reference for its domain model, algorithms, simulation semantics and tested behaviour.
 
-          The OpenTrafficSim checkout is available at:
-          $OTS_DIR
+          The workflow exports two environment variables for the reference checkout:
+          - OTS_DIR: absolute path to the temporary OpenTrafficSim clone.
+          - OTS_COMMIT: exact Git commit checked out by the workflow.
 
-          Its exact checked-out commit is:
-          $OTS_COMMIT
+          Use these environment variables when inspecting the reference tree. Do not assume a hard-coded runner path.
 
           The OTS checkout is a temporary reference tree outside this repository. Inspect it directly. Do not add it as a submodule, vendor the Java repository, or copy its entire source tree into this repository. Do not perform web research; the local checkout is the reference source.
 
