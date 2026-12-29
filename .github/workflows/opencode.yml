@@ -1,0 +1,231 @@
+name: OpenCode Traffic Engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: OpenCode model identifier (provider/model)
+        required: true
+        default: opencode/muse-ember-1.1-free
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: opencode-rd-traffic-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-engine:
+    name: Develop native traffic engine
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout rd-traffic
+        id: checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Clone OpenTrafficSim reference outside repository
+        id: ots
+        shell: bash
+        run: |
+          set -euo pipefail
+          OTS_DIR="$RUNNER_TEMP/opentrafficsim"
+          git clone --depth 1 https://github.com/averbraeck/opentrafficsim.git "$OTS_DIR"
+          OTS_COMMIT="$(git -C "$OTS_DIR" rev-parse HEAD)"
+          echo "OTS_DIR=$OTS_DIR" >> "$GITHUB_ENV"
+          echo "OTS_COMMIT=$OTS_COMMIT" >> "$GITHUB_ENV"
+          echo "OpenTrafficSim cloned to $OTS_DIR"
+          echo "Reference commit: $OTS_COMMIT"
+          echo "The clone is outside the rd-traffic checkout and will not be committed."
+
+      - name: Install OpenCode CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://opencode.ai/v2/install | bash
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+          "$HOME/.opencode/bin/opencode" --version
+
+      - name: Disable web research for headless execution
+        shell: bash
+        run: |
+          cat > opencode.jsonc <<'EOF'
+          {
+            "$schema": "https://opencode.ai/config.json",
+            "websearch": false
+          }
+          EOF
+
+      - name: Run continuous engine development
+        id: agent
+        continue-on-error: true
+        timeout-minutes: 345
+        shell: bash
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          LOG_DIR="$RUNNER_TEMP/rd-traffic-opencode-logs"
+          mkdir -p "$LOG_DIR"
+          cat > "$RUNNER_TEMP/rd-traffic-agent-prompt.md" <<'PROMPT'
+          You are the autonomous lead engineer building the Red Dust Traffic Engine in this repository.
+
+          ## Mission
+
+          Build a production-oriented, reusable native C++ traffic simulation engine, using the locally cloned OpenTrafficSim (OTS) source as a technical reference for its domain model, algorithms, simulation semantics and tested behaviour.
+
+          The OpenTrafficSim checkout is available at:
+          $OTS_DIR
+
+          Its exact checked-out commit is:
+          $OTS_COMMIT
+
+          The OTS checkout is a temporary reference tree outside this repository. Inspect it directly. Do not add it as a submodule, vendor the Java repository, or copy its entire source tree into this repository. Do not perform web research; the local checkout is the reference source.
+
+          This is a redesign and native implementation, not a mechanical Java-to-C++ translation. Preserve useful simulation semantics and validated algorithms while designing idiomatic C++ data structures, ownership, interfaces, scheduling and performance characteristics. Do not reproduce Java class hierarchies just to maintain superficial correspondence.
+
+          ## Product direction
+
+          The engine is intended to power Red Dust, a geographically authentic Zimbabwean open-world game, while remaining reusable outside that game.
+
+          It must ultimately support:
+          - Road networks with directed lanes, lane connectivity, routes and junctions.
+          - Microscopic vehicle simulation and behaviour.
+          - Car-following and lane-changing models informed by OTS.
+          - Traffic lights, priority rules, merges, roundabouts, pedestrian crossings and other junction interactions.
+          - Different road-user classes, including cars, buses/kombis, trucks, motorcycles, bicycles and pedestrians.
+          - Deterministic, controllable simulation advancement suitable for a game loop.
+          - Efficient simulation of agents at different relevance/fidelity levels as the world scales.
+          - A clean integration boundary for a future Godot adapter, without making the core depend on Godot.
+          - Left-hand traffic as a first-class network and behaviour configuration, required for Zimbabwe. Do not bake right-hand traffic assumptions into the core.
+
+          C++ is the primary implementation language. Prefer modern, portable C++ and a build system suitable for Linux, Windows and Android/ARM64. Keep the core independently buildable and testable. Design a narrow stable C ABI or similarly robust boundary where it materially helps future bindings, but do not prematurely build a large binding layer before the core contracts work.
+
+          ## Autonomous execution policy
+
+          This is a long-running engineering session. There are no predefined phases, milestones, ticket boundaries or approval gates. Do not stop after producing a plan, architecture report, skeleton, or first compiling prototype.
+
+          Continuously:
+          1. Inspect the OTS source and existing repository state.
+          2. Identify the highest-value unfinished engineering work.
+          3. Design and implement it.
+          4. Build and run relevant tests.
+          5. Diagnose failures and fix their causes.
+          6. Improve architecture, correctness, coverage, performance and documentation.
+          7. Repeat, choosing the next most valuable task.
+
+          Continue until the execution environment ends the session, including when the OpenCode daily usage allowance is exhausted. Do not intentionally stop early merely because a coherent subset works. Do not wait for user input.
+
+          ## Engineering requirements
+
+          - Start by inspecting the complete OTS module structure, build files, dependencies, domain abstractions, simulation engine, road network, GTU/vehicle models, car-following, lane-changing, intersection logic, units and tests.
+          - Identify OTS algorithms and behaviours worth reproducing, and distinguish them from Java/DSOL/DJUNITS infrastructure that should be replaced with native equivalents.
+          - Establish a coherent native architecture and implement working functionality, not documentation alone.
+          - Prefer small, explicit interfaces, value types, strong units where useful, deterministic random streams and clear ownership/lifetime rules.
+          - Avoid global mutable state and hidden simulation-order dependencies.
+          - Make simulation stepping explicit and reproducible. Define how events, time advancement, agent updates and interactions are ordered.
+          - Ensure the road network is authoritative: lane topology, direction, adjacency and junction connectivity must be represented consistently.
+          - Support left-hand traffic without mirroring or corrupting the underlying road geometry.
+          - Keep rendering and game-specific presentation out of the core.
+          - Build automated tests around numerical behaviour, invariants, edge cases and reference scenarios. Where practical, compare outputs against small OTS scenarios or independently derived expected results.
+          - Add benchmarks for meaningful hot paths and use profiling evidence before claiming performance.
+          - Maintain clear build instructions and document design decisions, model assumptions, deviations from OTS and known limitations.
+          - Keep third-party dependencies minimal and justified. Pin dependencies and record their licences and provenance accurately.
+          - Never claim tests, benchmarks, compatibility or parity that were not actually verified.
+          - Do not weaken or remove tests to make the build pass.
+          - Do not leave knowingly broken code or placeholder implementations represented as complete.
+          - Keep the repository buildable as the codebase evolves. Run the broadest feasible test suite before the session ends.
+
+          ## Scope and decision-making
+
+          The ambition is a substantial traffic simulation foundation, not a toy demonstration. Do not arbitrarily narrow the target to a tiny prototype. At the same time, prioritise foundational dependencies and implement the system in a technically sound order.
+
+          Make reasonable engineering decisions independently. When multiple designs are viable, choose the one with the best balance of correctness, extensibility, portability, maintainability and runtime performance, and document consequential trade-offs.
+
+          Do not make the engine depend on Red Dust source files or private implementation details. Red Dust should eventually consume this engine through explicit, versionable interfaces.
+
+          ## Repository and publication rules
+
+          - This repository is the engine's source of truth.
+          - Do not change Git remotes or rewrite history.
+          - Do not commit or push. The GitHub Actions workflow publishes the accumulated changes after the agent process exits, whether it exits successfully or unsuccessfully.
+          - Do not store the temporary OTS checkout inside this repository.
+          - Do not store credentials, tokens or other secrets.
+          - Review the repository diff before finishing; exclude build products, temporary downloads, caches and generated files unless they are intentional, reproducible project artifacts.
+          - Keep the repository's documentation and build instructions aligned with the implementation.
+
+          Start now. Work continuously and make substantive progress for as long as the execution and model allowance permit.
+          PROMPT
+
+          # The workflow reserves time after this step for cleanup and publication.
+          opencode run --standalone --auto --model "$MODEL" "$(cat "$RUNNER_TEMP/rd-traffic-agent-prompt.md")" 2>&1 | tee "$LOG_DIR/opencode.log"
+
+      - name: Check patch formatting (informational)
+        if: always() && steps.checkout.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          git diff --check
+          code=$?
+          if [ "$code" -ne 0 ]; then
+            echo "::warning::git diff --check reported issues; changes will still be committed for inspection."
+          fi
+          exit 0
+
+      - name: Remove temporary OpenCode configuration
+        if: always() && steps.checkout.outcome == 'success'
+        run: rm -f opencode.jsonc
+
+      - name: Upload execution log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rd-traffic-opencode-log
+          path: ${{ runner.temp }}/rd-traffic-opencode-logs/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Commit and push all agent changes, including partial work
+        if: always() && steps.checkout.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.OPENCODE_PUSH_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$(git status --porcelain)" ]]; then
+            echo "No repository changes to publish."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore: autonomous traffic engine development"
+
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::OPENCODE_PUSH_TOKEN is not configured; local runner commit cannot be pushed."
+            exit 1
+          fi
+
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" push origin "HEAD:$GITHUB_REF_NAME"
+
+      - name: Summarize agent outcome
+        if: always()
+        shell: bash
+        env:
+          AGENT_OUTCOME: ${{ steps.agent.outcome }}
+          AGENT_CONCLUSION: ${{ steps.agent.conclusion }}
+        run: |
+          {
+            echo "### Autonomous engine development"
+            echo ""
+            echo "- OpenCode step outcome: `$AGENT_OUTCOME`"
+            echo "- OpenCode step conclusion: `$AGENT_CONCLUSION`"
+            echo "- The workflow attempted to publish repository changes regardless of the agent outcome."
+            echo "- The OTS source checkout was temporary and outside the repository."
+          } >> "$GITHUB_STEP_SUMMARY"
