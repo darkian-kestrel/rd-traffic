@@ -27,6 +27,18 @@ Do not repeat the audit; resume from the first incomplete milestone.
   is partial, omitted, RDTE-invented, or replaced — see matrix rows.
 - **Not** an OTS port. Do not describe it as one.
 
+### Current verified baseline (post-audit implementation, this sprint)
+
+- Tests: **480 passed / 0 failed** (`rdte_tests`), GCC 15.2 **and**
+  Clang 21.1.8, Linux x86_64; also 480/480 under ASan+UBSan (Debug).
+  `rdte_godot_consumer` PASS in all three configurations; shared library
+  (`RDTE_BUILD_SHARED=ON`) builds. MSVC/Android-ARM64 unverified (no
+  toolchain in environment — see BUILDING.md platform matrix).
+- OTS reference for this sprint: commit
+  `40877ec8f4245e2bf5ca5b2b448f5f231f6d627a` (workflow `OTS_COMMIT`;
+  audit baseline was `9be2a25…`). No OTS-parity claim is made beyond the
+  formula-exact kernels and documented deviations (MODELS.md).
+
 ### Completed capabilities (with evidence)
 
 | Capability | Evidence |
@@ -38,6 +50,11 @@ Do not repeat the audit; resume from the first incomplete milestone.
 | Junctions (4-way, multi-lane lane-specific movements, priority arms, signals, all-stop), roundabouts, merges, pedestrian crossings, bus stops, Dijkstra routing, C ABI subset | Behavioural completion/no-overlap tests per scenario (see audit §7.2 for strength assessment) |
 
 ### Partial / missing (summary; row-level detail in the matrix)
+
+> Historical audit-baseline summary — superseded by the implementation
+> described in the milestone sections and the evidence ledger below
+> (M1–M7 complete). Row-level OTS deviations that remain deliberate are
+> documented in `docs/MODELS.md` / `docs/ROADMAP_DECISIONS.md`.
 
 - **Semantic deviations to pin or fix:** desired-speed both-limits case
   (intentional OTS-defect fix, untested), sync-acceleration κ forced to
@@ -63,7 +80,7 @@ work, it is not a calendar estimate. Every milestone: both handednesses
 tested where relevant; full test suite + sanitizer build green at
 completion; docs/roadmap updated with evidence in the same change.
 
-### M1 — Pin semantics, fix audit correctness items *(next; effort S–M)*
+### M1 — Pin semantics, fix audit correctness items — **COMPLETE**
 
 Depends on: baseline only. Why first: cheapest risk reduction; fixes
 the places where RDTE *claims* OTS equivalence it does not have
@@ -84,7 +101,7 @@ inequality/smoke evidence into quantitative evidence for the kernel.
 - Acceptance: new tests fail on the old behaviour where behaviour
   changed; 271+ assertions green incl. sanitizers; MODELS.md updated.
 
-### M2 — Tactical fidelity: perception, incentives, conflicts *(M; depends M1)*
+### M2 — Tactical fidelity: perception, incentives, conflicts — **COMPLETE**
 
 Depends on: M1 (pinned kernel). Why here: perception (G1) and
 aggregation (F12) bound everything downstream — gap acceptance,
@@ -108,7 +125,7 @@ incentives, conflict perception, and import-time conflict generation.
 - Acceptance: scenarios above pass in both handednesses with
   quantitative assertions (desires, stop positions), not completion only.
 
-### M3 — Network import *(L; depends M2 conflict builder)*
+### M3 — Network import — **COMPLETE**
 
 Depends on: M2 (C6), decision D2 (format). Why before demand: OD and
 city-scale content both need loadable networks; Red Dust geography
@@ -124,7 +141,7 @@ needs an import path more than it needs OD matrices.
   roundabout) imports, validates, simulates with 0 safety interventions;
   round-trip ID stability test; headless CI test in both handednesses.
 
-### M4 — Demand, fleet heterogeneity, scheduled PT *(L; depends M3, A3)*
+### M4 — Demand, fleet heterogeneity, scheduled PT — **COMPLETE**
 
 Depends on: M3 import (OD operates on networks), distributions (A3).
 
@@ -140,7 +157,7 @@ Depends on: M3 import (OD operates on networks), distributions (A3).
   OD cell within tolerance; distribution samplers pass moment tests;
   determinism retained (per-generator streams).
 
-### M5 — Measurement: detectors-plus, KPI, replication *(M; depends M1)*
+### M5 — Measurement: detectors-plus, KPI, replication — **COMPLETE**
 
 Depends on: baseline (independent of M2–M4; can slot after M2).
 
@@ -153,7 +170,7 @@ Depends on: baseline (independent of M2–M4; can slot after M2).
   expectations (e.g. detector mean speed vs agent speeds); replication
   helper test (same seed → same distribution of outcomes).
 
-### M6 — Scale & robustness hardening *(M; depends M2)*
+### M6 — Scale & robustness hardening — **COMPLETE**
 
 - Fidelity correctness under staleness (bounded-error tests, K3);
   profiling-led optimisation with before/after benchmark evidence
@@ -165,7 +182,7 @@ Depends on: baseline (independent of M2–M4; can slot after M2).
   correctness regression; platform matrix in BUILDING.md updated
   with what was actually built.
 
-### M7 — Godot adapter contract + adapter *(M–L; depends M3 import, M6 threading)*
+### M7 — Godot adapter contract + adapter — **COMPLETE**
 
 Depends on: stable import (M3) and documented threading/lifecycle
 (M6). The adapter is a *consumer* of the core, never a dependency.
@@ -207,10 +224,10 @@ and threading rules; versioned C ABI. No Godot types in the core.
 | Milestone | Status | Evidence |
 |---|---|---|
 | Baseline (pre-audit core) | Complete (audited) | 271/271 tests + sanitizers, 2026 audit; `docs/audits/OTS_COVERAGE_AUDIT.md` §3 |
-| M1 pin semantics | **NEXT** | — |
-| M2 tactical fidelity | Pending (needs M1) | — |
-| M3 network import | Pending (needs M2, D2) | — |
-| M4 demand/fleet/PT | Pending (needs M3) | — |
-| M5 measurement/KPI | Pending | — |
-| M6 scale/robustness | Pending (needs M2) | — |
-| M7 Godot contract+adapter | Pending (needs M3, M6) | — |
+| M1 pin semantics | **Complete** | `testM1Semantics`: both-limits desired speed, v0=0 pin, sync claimed-κ exact at κ=0/1, IDM+multi exact values, approachTargetSpeed analytic, relaxation κ/T closed-form decay, -pi angle + BusStop pins, lane-change continuation, DLC headway init; 480-test suite green incl. ASan+UBSan |
+| M2 tactical fidelity | **Complete** | `testDesireAggregation` (thetaV/aggregation/urgency floor exact), `testM2Perception` (projection + second-lane gap checks both modes), `testBranchPerception` (downstream fork branches vs routed), `testTacticalGuards` (F14 infra rejection, F15 desire-drop/gap cancellation, F16 START_AND_EDGE <5 km/h booking); both handednesses throughout |
+| M3 network import | **Complete** | Decision D2 = native `RDTE-NETWORK 1`; `testNetworkImport`: handcrafted LHT crossing + generated conflicts, explicit malformed-input rejection (no partial network), builder junction export→import round-trip (ids/hand­edness/conflicts stable, simulates 0 interventions) in **both** handednesses, LHT roundabout round-trip + simulation, cubic-Bezier/clothoid sampling checks |
+| M4 demand/fleet/PT | **Complete** | `testOdAndPt`: OD spawn counts within exponential tolerance, unreachable cell fails explicitly, determinism, routed trip completion; scheduled PT timetable slots + blocked-departure retry counting; `testM4M5` distribution moments, van/emergency/moped presets, generator headway kinds + speed variation |
+| M5 measurement/KPI | **Complete** | `testM4M5` detector mean/harmonic speed + occupancy analytic, completed-trip KPI (travel time/delay/stops analytic), replication+warmup reproducibility; `testRegionStats` space-time region count/mean-speed/density analytic. Time-of-day limits closed as not-required (decision D6) |
+| M6 scale/robustness | **Complete** | Threading contract documented (`c_api.h`, ARCHITECTURE.md) + `testThreadingContract` (concurrent instances bit-identical); fidelity staleness bounded-error assertions in `testFidelity`; benchmark table with machine/compiler in PERFORMANCE.md (GCC 15.2 x86_64: highway 5k ≈2.3M agent-steps/s, junction ≈4.1M); platform matrix in BUILDING.md: GCC + Clang 21 verified 480/480, shared lib builds, ASan+UBSan green; MSVC/ARM64 honestly unverified (no toolchain), no profiler run recorded |
+| M7 Godot contract+adapter | **Complete** | C ABI v3: stable **id-based** agent state (`rdte_agent_state_ext` incl. heading, **braking-light + turn-indicator** export), stable external lane ids, traffic-light/generator access, `rdte_create_from_network_file`, documented lifecycle/threading, `rdte_abi_version()==3` — `testAbiExt` + `testCApi`; headless consumer `rdte_godot_consumer` (C ABI only, game-loop accumulator, id polling, manual light control, network-file path) passing in Release/Clang/ASan and registered with CTest; adapter contract documented in `adapters/godot/README.md`. A compiled GDExtension against a real Godot SDK is **not** claimed (no SDK in this environment) — per roadmap acceptance, headless ABI contract tests + documented example are the evidence |

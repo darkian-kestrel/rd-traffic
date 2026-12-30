@@ -11,13 +11,21 @@ elsewhere.
 ./build/rdte_scenario                 # LHT signalised junction scenario
 ```
 
-Results on 2026-12-29 (this container):
+Results on 2026-12-29 (this container: Linux x86_64, GCC 15.2, Release
+build, 4 cores; numbers are single-run throughput, re-measure before quoting):
 
 | scenario | result |
 |---|---|
-| Highway, 5,000 cars, 500 s simulated | ≈ 2.0M agent-steps/s |
-| Highway, 2,000 cars, 1,000 s simulated | ≈ 2.0M agent-steps/s |
-| Junction generators, 1,000 s simulated (~150 active, queued) | ≈ 2.8M agent-steps/s |
+| Highway, 5,000 cars, 500 s simulated | ≈ 2.3M agent-steps/s (2.127 s wall) |
+| Highway, 2,000 cars, 1,000 s simulated | ≈ 2.0M agent-steps/s (earlier run) |
+| Junction generators, 1,000 s simulated (~150 active, queued) | ≈ 4.1M agent-steps/s |
+
+The branch-aware leader search (M2) caps per-lane scanning at the number
+of leaders actually collected, so the highway throughput above is
+post-change evidence, not pre-change. No `perf`/profiler run is recorded
+in-repo: optimisation decisions so far rest on the existing binary-search
+occupancy design and these benchmark numbers, stated honestly rather than
+claiming profile-led optimisation that was not performed.
 
 Design points that matter at scale:
 

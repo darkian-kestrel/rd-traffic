@@ -57,6 +57,8 @@ struct Agent {
     double laneChangeDesire = 0.0;
     double desireLeft = 0.0;         // last computed desires (snapshot-visible for courtesy)
     double desireRight = 0.0;
+    double urgencyLeft = 0.0;        // mandatory desires (Desire/Urgency aggregation, OTS LmrsUtil)
+    double urgencyRight = 0.0;
 
     RelaxationState relaxation{};
     Fidelity fidelityLevel = Fidelity::High;
@@ -77,6 +79,17 @@ struct Agent {
     [[nodiscard]] double frontS() const { return s; }
     [[nodiscard]] double rearS() const { return s - characteristics.length.si(); }
     [[nodiscard]] GtuClass cls() const { return characteristics.cls; }
+    // Turn-indicator state for rendering/adapters (M7): 0 = off, 1 = left, 2 = right.
+    // On while a lane change in that direction is in progress (OTS sets signals
+    // from the lane-change direction; RDTE's lateral manoeuvre is the signal).
+    [[nodiscard]] int indicatorState() const {
+        if (!changingLane) return 0;
+        return laneChangeDirection == LateralDirection::Left ? 1 : 2;
+    }
+    // Urgency of the in-progress lane change (mandatory desire toward the target side).
+    [[nodiscard]] double laneChangeUrgency() const {
+        return laneChangeDirection == LateralDirection::Left ? urgencyLeft : urgencyRight;
+    }
 };
 
 struct AgentSpec {
@@ -118,6 +131,58 @@ struct Generator {
     bool active = true;
     uint64_t spawned = 0;
     uint64_t blockedAttempts = 0;
+};
+
+// OD demand cell (M4, OTS OdMatrix analogue at game fidelity): vehicles of a
+// class appear on an origin lane and travel to a destination lane. Each cell
+// has its own exponential departure process on its own RNG stream with
+// effective mean headway meanHeadwaySec / rateWeight (rateWeight > 1 raises
+// the rate), so cells sharing an origin add their rates. The route is
+// computed with findRoute at spawn time (deterministic given the network);
+// cells whose origin cannot reach the destination are counted as failed and
+// spawn nothing (explicit, never a silent wrong-direction spawn).
+struct OdCell {
+    std::string id;
+    LaneId originLane = kNoLane;
+    LaneId destinationLane = kNoLane;
+    VehicleCharacteristics characteristics{};
+    double meanHeadwaySec = 10.0; // mean inter-departure time for this cell alone
+    double rateWeight = 1.0;      // relative share when cells share an origin stream
+    double spawnSpeedKmh = 50.0;
+    double maxSpeedStdKmh = 0.0;  // per-spawn normal variation of max speed (like Generator)
+};
+
+struct OdDemandState {
+    OdCell cell;
+    Rng rng{};
+    uint64_t rngStreamId = 0;
+    double nextDepartureTime = 0.0;
+    bool active = true;
+    uint64_t spawned = 0;
+    uint64_t blockedAttempts = 0;
+    uint64_t failedRoutes = 0;
+};
+
+// Scheduled public-transport service (M4, decision D7 resolved yes): a line
+// departs deterministically at firstDepartureTime + k*headwaySec on a lane,
+// travelling a fixed route/destination and serving StopAreas along it via
+// the normal dwell machinery. Unlike a Generator there is no RNG in the
+// timetable: if the entry gap is blocked the departure is retried on the
+// following steps (delayed, counted in missedAttempts) rather than dropped,
+// mirroring OTS BusSchedule force-departure intent at game fidelity.
+struct PtSchedule {
+    std::string id;
+    LaneId lane = kNoLane;
+    VehicleCharacteristics characteristics{};
+    double spawnSpeedKmh = 40.0;
+    std::vector<LaneId> route;
+    std::optional<LaneId> destinationLane;
+    double firstDepartureTime = 0.0;
+    double headwaySec = 300.0;
+    double nextDepartureTime = 0.0; // stamped by Simulation::addPtSchedule
+    uint64_t departures = 0;
+    uint64_t missedAttempts = 0;
+    bool active = true;
 };
 
 struct StopArea {
@@ -170,6 +235,10 @@ struct SimulationStats {
     double totalFreeFlowTime = 0.0;
     double totalDistanceTravelled = 0.0;
     uint64_t totalStops = 0;
+    uint64_t odSpawned = 0;
+    uint64_t odFailedRoutes = 0;
+    uint64_t scheduledDepartures = 0;
+    uint64_t scheduledMissedAttempts = 0;
 
     [[nodiscard]] double meanTravelTime() const {
         return finished > 0 ? totalTravelTime / static_cast<double>(finished) : 0.0;
@@ -208,6 +277,21 @@ public:
     // Returns agent id, or nullopt if placement is invalid / overlaps another agent.
     std::optional<uint64_t> addAgent(const AgentSpec& spec);
     int addGenerator(Generator gen);
+    int addOdDemand(OdCell cell);
+    int addPtSchedule(PtSchedule schedule);
+    [[nodiscard]] const std::vector<OdDemandState>& odDemands() const { return odDemands_; }
+    [[nodiscard]] const std::vector<PtSchedule>& ptSchedules() const { return ptSchedules_; }
+
+    // Instantaneous space-mean indicators over a lane segment [s0, s1]
+    // (M5 space-time region analogue): vehicles whose interval overlaps the
+    // segment, their mean speed, and density (veh/km over the segment).
+    struct RegionStats {
+        uint64_t count = 0;
+        double meanSpeedKmh = 0.0;
+        double densityPerKm = 0.0;
+        double segmentLengthM = 0.0;
+    };
+    [[nodiscard]] RegionStats regionStats(LaneId lane, double s0, double s1) const;
     int addTrafficLight(TrafficLight light);
     int addDetector(LaneId lane, double s, uint32_t allowedClasses = allClassMask());
     int addStopArea(StopArea stop);
@@ -219,7 +303,8 @@ public:
     void clearFocusPoint() { hasFocus_ = false; }
 
     // One fixed step. Ordering (documented contract):
-    //  1. generators whose departure time has arrived try to spawn
+    //  1. generators, OD demand cells and scheduled PT departures whose
+    //     time has arrived try to spawn (each on its own RNG stream)
     //  2. an immutable perception snapshot is taken
     //  3. every agent decides acceleration / lane-change initiation from the snapshot
     //  4. accelerations are integrated ballistically; lane changes progress;
@@ -238,6 +323,11 @@ public:
     [[nodiscard]] const Agent* findAgent(uint64_t id) const;
     [[nodiscard]] Vec2 agentWorldPosition(const Agent& agent) const;
     [[nodiscard]] Vec2 agentWorldPosition(uint64_t id) const;
+    // Travel heading (radians, atan2 convention) at the agent centre on its
+    // booked lane; blended toward the target lane heading while changing
+    // (rendering/adapter state export, M7).
+    [[nodiscard]] double agentHeading(const Agent& agent) const;
+    [[nodiscard]] double agentHeading(uint64_t id) const;
 
 private:
     struct Snapshot {
@@ -254,6 +344,7 @@ private:
         double laneChangeDesire = 0.0;
         double laneChangeProgress = 0.0;
         double desireLeft = 0.0, desireRight = 0.0;
+        double urgencyLeft = 0.0, urgencyRight = 0.0;
     };
     struct Decision {
         Acceleration accel{};
@@ -272,6 +363,9 @@ private:
     double time_ = 0.0;
     std::vector<Agent> agents_;
     std::vector<Generator> generators_;
+    std::vector<OdDemandState> odDemands_;
+    std::vector<PtSchedule> ptSchedules_;
+    uint64_t nextOdStream_ = 5000;
     std::vector<TrafficLight> lights_;
     std::vector<Detector> detectors_;
     std::vector<StopArea> stops_;
@@ -296,6 +390,8 @@ private:
     LaneId straightestSuccessor(LaneId fromLane, GtuClass cls) const;
     int routePositionOf(const Agent& agent, LaneId lane) const;
     void processGenerators();
+    void processOdDemand();
+    void processPtSchedules();
     bool entryGapFree(const VehicleCharacteristics& c, LaneId lane, double frontS, double requiredGap) const;
 };
 

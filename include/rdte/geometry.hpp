@@ -129,4 +129,62 @@ inline bool segmentIntersection(Vec2 p1, Vec2 p2, Vec2 p3, Vec2 p4, double& tOut
     return tOut >= -1e-9 && tOut <= 1.0 + 1e-9 && uOut >= -1e-9 && uOut <= 1.0 + 1e-9;
 }
 
+// ---- Curve sampling for imported / authored geometry (audit A6) ----
+// Converters (OpenDRIVE/OTS-XML/city data) express curves in their native
+// parameterisations; RDTE lanes store polylines, so curves are sampled to
+// centreline points at import/authoring time. These helpers provide the
+// quadratic/cubic Bezier and clothoid (Euler spiral) samplers OTS uses
+// (BezierCubic2d / Clothoid2d), with explicit segment counts so fidelity is
+// a deliberate, testable choice rather than a hidden tolerance.
+
+// Quadratic Bezier B(t) = (1-t)^2 P0 + 2(1-t)t P1 + t^2 P2, t in [0,1].
+inline Vec2 quadraticBezierPoint(Vec2 p0, Vec2 p1, Vec2 p2, double t) {
+    double u = 1.0 - t;
+    return p0 * (u * u) + p1 * (2.0 * u * t) + p2 * (t * t);
+}
+inline std::vector<Vec2> sampleQuadraticBezier(Vec2 p0, Vec2 p1, Vec2 p2, int segments) {
+    std::vector<Vec2> pts;
+    if (segments < 1) segments = 1;
+    pts.reserve(static_cast<std::size_t>(segments) + 1);
+    for (int i = 0; i <= segments; ++i) pts.push_back(quadraticBezierPoint(p0, p1, p2, static_cast<double>(i) / segments));
+    return pts;
+}
+// Cubic Bezier (OTS BezierCubic2d parameterisation).
+inline Vec2 cubicBezierPoint(Vec2 p0, Vec2 p1, Vec2 p2, Vec2 p3, double t) {
+    double u = 1.0 - t;
+    return p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t);
+}
+inline std::vector<Vec2> sampleCubicBezier(Vec2 p0, Vec2 p1, Vec2 p2, Vec2 p3, int segments) {
+    std::vector<Vec2> pts;
+    if (segments < 1) segments = 1;
+    pts.reserve(static_cast<std::size_t>(segments) + 1);
+    for (int i = 0; i <= segments; ++i) pts.push_back(cubicBezierPoint(p0, p1, p2, p3, static_cast<double>(i) / segments));
+    return pts;
+}
+// Clothoid (Euler spiral) sampling: curvature grows linearly,
+// kappa(s) = kappa0 + rate*s, heading theta(s) = theta0 + kappa0*s + rate*s^2/2.
+// Integrated with fine midpoint steps (step <= 0.25 m internally) so the
+// sampled polyline tracks the true spiral well inside lane-width tolerances.
+inline std::vector<Vec2> sampleClothoid(Vec2 start, double heading0, double kappa0, double curvatureRate,
+                                        double length, double sampleStep = 2.0) {
+    std::vector<Vec2> pts;
+    pts.push_back(start);
+    if (!(length > 0)) return pts;
+    if (!(sampleStep > 0)) sampleStep = 2.0;
+    double ds = std::min(0.25, sampleStep);
+    Vec2 p = start;
+    double sOut = sampleStep;
+    for (double s = ds; s <= length + 1e-9; s += ds) {
+        double smid = s - 0.5 * ds;
+        double theta = heading0 + kappa0 * smid + 0.5 * curvatureRate * smid * smid;
+        p += Vec2{std::cos(theta), std::sin(theta)} * ds;
+        if (s >= sOut - 1e-9 || s + ds > length) {
+            pts.push_back(p);
+            sOut += sampleStep;
+        }
+    }
+    if ((pts.back() - p).lengthSquared() > 0) pts.push_back(p);
+    return pts;
+}
+
 } // namespace rdte

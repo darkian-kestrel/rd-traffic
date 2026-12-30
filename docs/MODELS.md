@@ -80,10 +80,10 @@ Three modes mirroring OTS `Relaxation` (`Dynamic` default, `Lmrs`, `Static`):
 - **Informed**: threshold `−b·desire`; the ego's synchronization acceleration
   to the target leader and the follower's synchronization acceleration to
   the ego must both be ≥ threshold (synchronization = car following with
-  relaxed T). Deviation found by the coverage audit: RDTE forces κ=0
-  under Dynamic relaxation, whereas OTS `LmrsUtil.synchronizationAcceleration`
-  only overrides T and leaves the claimed κ in effect — see
-  `docs/audits/OTS_COVERAGE_AUDIT.md` matrix E5 and ROADMAP M1.
+  relaxed T). The claimed κ is kept in synchronization (OTS
+  `LmrsUtil.synchronizationAcceleration` overrides T only); pinned by exact
+  analytic tests at κ=0 and κ=1 (audit E5, fixed in M1). The
+  second-lane-changer term is implemented in both modes (M2 test scenario).
 
 ## Accelerations composed per step
 
@@ -97,15 +97,22 @@ The tactical acceleration is the minimum of:
   vehicle at `vTar²/v` placed one equilibrium headway beyond the boundary,
   as in OTS `CarFollowingUtil`);
 - synchronization/courtesy: followers in a target lane decelerate for a
-  lane changer with desire ≥ `dCoop` whose rear is ahead of them.
+  lane changer with desire ≥ `dCoop` whose rear is ahead of them, gated to
+  speeds ≥ creep speed 9 km/h (OTS `Cooperation.PASSIVE_MOVING`, the OTS
+  default) and floored at `−u_eff·bUrg` (OTS urgency decel floor,
+  `bUrg = b` if urgency ≥ `dCoop` else `b0`). Documented RDTE deviation:
+  `u_eff = max(mandatory urgency, directional desire)` so voluntary
+  changers — whose OTS urgency is 0, which would disable the floor
+  entirely — still receive bounded cooperation at game fidelity.
 
 The result is bounded by vehicle capability (`maxAcceleration`/
 `minAcceleration`). Note (audit finding): OTS `VehicleModel.MINMAX`
 exists but has no call site in OTS's LMRS flow (effective OTS bound is
 only a −100 m/s² plan clamp), so RDTE's always-bound behaviour is a
 deliberate game-engine deviation, not OTS-effective semantics — see
-audit matrix B3. The braking-light empirical rule is implemented as a
-utility (`brakingLightsOn`) but is not yet wired into agent state.
+audit matrix B3. The braking-light empirical rule (`brakingLightsOn`) is
+wired into agent state (`Agent::brakingLights`, updated every step from
+the decided acceleration) and exported through the C ABI.
 
 ## Lane-change incentives (LMRS-inspired, simplified)
 
@@ -126,11 +133,53 @@ utility (`brakingLightsOn`) but is not yet wired into agent state.
   one passing lane (`maxLanesFromSlowSide`); bicycles/pedestrians stay on
   the slow-side lane; pedestrians never change lanes.
 
-Known simplifications vs LMRS: no socio-speed/queue/bus-stop incentives, no
-urgency-vs-desire distinction, and the "second lane lane-changer" term of
-OTS gap acceptance is not implemented. Lane bookkeeping uses edge-at-½
-during the change (between OTS `START` and `EDGE`); OTS's `START_AND_EDGE`
-low-speed variant is a candidate refinement.
+Desire/Urgency aggregation (M2, OTS `LmrsUtil.getLaneChangeUrgency`):
+mandatory desire (route, combined by maximum) and voluntary desire (speed +
+stay-on-slow, summed) combine per side as
+`desire = mandatory + lambdaV · thetaV · voluntary`, where `thetaV` is 1
+unless mandatory and voluntary oppose in sign, then falls linearly from 1
+to 0 across `dSync..dCoop` (actor `lambdaV`, default 1.0). Urgency per side
+is the mandatory desire clamped to `[0, desire]` (OTS `Urgency` record) and
+feeds the courtesy/sync decel floors above. Cancellation: a pre-edge lane
+change is cancelled when the directional desire drops below `dFree`
+(OTS replan-to-NONE semantics), in addition to the alongside/gap vetoes.
+Initiation additionally rejects manoeuvres while infrastructure braking
+exceeds `bCrit` on the current lane, when a red light on the target lane
+cannot be stopped for within `bCrit`, or when a vehicle occupies a merge
+conflict <10 m ahead on the target lane (OTS `acceptLaneChange` F14 checks,
+at RDTE snapshot fidelity). Lane bookkeeping is EDGE-at-½ with the OTS
+`START_AND_EDGE` low-speed variant: below 5 km/h the booking switches at
+START (immediately), which avoids the dense-traffic crawl deadlock.
+
+Perception (M2): leader search is branch-aware at genuine forks — when a
+downstream lane (not the ego's booked lane) splits into successor lanes
+that do not conflict with each other, leaders on every branch are
+considered, closest first; junction connector sets always conflict
+pairwise and therefore keep single-path (route/straightest) perception, so
+signalised-junction behaviour is unchanged. Neighbour-lane longitudinal
+positions (follower/alongside/booking transfer) use true geometric
+projection (`Polyline::projectS`), not arc-length scaling.
+
+Known simplifications vs full LMRS: the 18-class incentive library is
+reduced to route/speed/stay-on-slow (socio-speed, queue, bus-stop and
+courtesy-at-desire-level incentives remain omitted — audit F7–F11);
+voluntary-changer courtesy uses the documented `u_eff` deviation above.
+
+## Demand, distributions and public transport (M4)
+
+- Typed samplers on per-stream `Rng`: Normal, truncated Normal, LogNormal,
+  Triangular, Uniform, Exponential, discrete-weighted (moment-tested).
+- Generators support exponential/constant/uniform/triangular/lognormal
+  headways and per-spawn normal variation of maximum speed (mirrors OTS
+  template distributions such as truck Normal(90, 2.5) km/h).
+- OD demand (`OdCell`): per-cell exponential departures on the cell's own
+  RNG stream (effective mean = meanHeadway/rateWeight), route computed by
+  Dijkstra at spawn; unreachable destinations fail explicitly and count in
+  stats — never a silent wrong-direction spawn.
+- Scheduled PT (`PtSchedule`, decision D7 = yes): deterministic timetable
+  departures (`firstDeparture + k·headway`) serving `StopArea` dwells along
+  the route; blocked entries are retried next step (delayed, counted in
+  `missedAttempts`), never dropped.
 
 ## Vehicle classes
 
@@ -138,8 +187,11 @@ Presets (dimensions/max speeds follow OTS `DefaultsNl` constants where
 they exist): car 4.19×1.7 m @180 km/h, truck 12×2.55 @90 (OTS uses a
 Normal(90, 2.5) distribution; RDTE uses a constant plus type limit),
 bus 12×2.55 @100, motorcycle 2.1×0.7 @180, bicycle 1.9×0.6 @35.
-Kombi (5.8×2.0 @140) and pedestrian (0.5×0.5 @6 km/h) are RDTE presets:
-`DefaultsNl` defines **no** pedestrian template (see audit matrix B2).
+Van (5.0×2.4 @180), Emergency (5.0×2.55 @180) and Moped (inherits the
+bicycle template 1.9×0.6 @35, motorised bounds are RDTE presets) follow OTS
+`DefaultsNl` templates (M4). Kombi (5.8×2.0 @140) and pedestrian
+(0.5×0.5 @6 km/h) are RDTE presets: `DefaultsNl` defines **no** pedestrian
+template (see audit matrix B2).
 Acceleration capability bounds and per-class behaviour tweaks are RDTE
 presets (documented in `driver_params.hpp`), not OTS values.
 Pedestrians and bicycles use the same following machinery with their own

@@ -35,6 +35,7 @@ struct DriverParams {
     double dFree = 0.365;
     double dSync = 0.577;
     double dCoop = 0.788;
+    double lambdaV = 1.0; // OTS LAMBDA_V: weight of voluntary desire in aggregation (LmrsUtil)
     Speed vGain{69.6 / 3.6};     // anticipation speed difference at full desire
     double socio = 1.0;          // sensitivity to others' speed (reserved, used in speed incentive weighting)
 

@@ -283,6 +283,50 @@ inline Acceleration boundAcceleration(Acceleration a, Acceleration maxAccel, Acc
     if (a.si() < minAccel.si()) return minAccel;
     return a;
 }
+// ---- Desire/Urgency aggregation (OTS LmrsUtil.getLaneChangeUrgency) ----
+// Mandatory incentives (in RDTE: route) combine by maximum; voluntary
+// incentives (speed, stay-on-slow) sum. The aggregated desire per side is
+//   desire = mandatory + lambdaV * thetaV(mandatory, voluntary) * voluntary
+// where thetaV is 1 when |mandatory| <= dSync or when mandatory and
+// voluntary agree in sign, and decreases linearly from 1 to 0 across
+// dSync..dCoop for opposing signs (OTS getThetaV). Urgency per side is the
+// mandatory desire itself (OTS Urgency record), used by synchronization /
+// cooperation floors: decel from courtesy or sync is limited to
+// -urgency * bUrg with bUrg = b when urgency >= dCoop else b0 (OTS
+// Cooperation.PASSIVE / Synchronization).
+struct DesireUrgency {
+    double desireLeft = 0.0;
+    double desireRight = 0.0;
+    double urgencyLeft = 0.0;
+    double urgencyRight = 0.0;
+};
+inline double thetaV(double mandatory, double voluntary, double dSync, double dCoop) {
+    double a = std::fabs(mandatory);
+    if (a <= dSync || mandatory * voluntary >= 0.0) return 1.0;
+    if (a < dCoop) return (dCoop - a) / std::max(1e-12, dCoop - dSync);
+    return 0.0;
+}
+inline DesireUrgency aggregateDesires(double mandatoryLeft, double mandatoryRight, double voluntaryLeft,
+                                      double voluntaryRight, const DriverParams& p) {
+    DesireUrgency out;
+    out.desireLeft = mandatoryLeft + p.lambdaV * thetaV(mandatoryLeft, voluntaryLeft, p.dSync, p.dCoop) * voluntaryLeft;
+    out.desireRight = mandatoryRight + p.lambdaV * thetaV(mandatoryRight, voluntaryRight, p.dSync, p.dCoop) * voluntaryRight;
+    // OTS Urgency record clamp: urgency in [0, desire] if desire > 0, else 0.
+    auto clampUrgency = [](double desire, double mandatory) {
+        return desire < 0.0 ? 0.0 : std::clamp(mandatory, 0.0, desire);
+    };
+    out.urgencyLeft = clampUrgency(out.desireLeft, mandatoryLeft);
+    out.urgencyRight = clampUrgency(out.desireRight, mandatoryRight);
+    return out;
+}
+// OTS urgency decel floor: courtesy/sync braking magnitude is capped at
+// urgency * bUrg (bUrg = b if urgency >= dCoop else b0). Returns the floor
+// acceleration (negative or zero) that bounds a courtesy/sync acceleration.
+inline double urgencyDecelFloor(double urgency, const DriverParams& p) {
+    double bUrg = (urgency >= p.dCoop) ? p.b.si() : p.b0.si();
+    return -std::clamp(urgency, 0.0, 1.0) * bUrg;
+}
+
 // OTS VehicleModel default braking-light rule.
 inline bool brakingLightsOn(Speed speed, Acceleration a) {
     double threshold = (speed.si() < 6.9444444 ? 0.0 : -0.2) - 0.15 - 0.00025 * speed.si() * speed.si();

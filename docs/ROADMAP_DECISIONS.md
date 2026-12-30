@@ -32,8 +32,12 @@ resolution before the milestone that depends on it).
   but a niche format RDTE would own alone); (b) OpenDRIVE (industry
   standard, city-data tooling exists, but curves + huge schema);
   (c) native neutral format (JSON/YAML) designed for RDTE + a converter.
-- **Status:** UNDECIDED — blocks M3. Needs input on Red Dust's city-data
-  pipeline (what format the world is authored/exported in) before M3.
+- **Status:** DECIDED — option (c), implemented in M3: the native neutral
+  `RDTE-NETWORK 1` text format (`network_import.hpp`), with stable external
+  ids, handedness as configuration, explicit line-numbered errors (no
+  partial networks), a general conflict generator, and full-precision
+  export round-trip. OpenDRIVE/OTS-XML converters are expected to emit
+  this format; the core stays dependency-free.
 - **Consequences:** whichever is chosen must preserve stable external
   IDs, carry handedness as configuration (OTS-XML LaneKeeping is
   per-link and inert; OpenDRIVE rule is per-road), and run the M2
@@ -47,8 +51,11 @@ resolution before the milestone that depends on it).
 - **Options:** (a) port aggregation + urgency + key incentives (route
   n-based, speed gate removal, keep/stay-on-slow alignment) — M2 as
   planned; (b) keep simplified model, document as game-grade.
-- **Status:** UNDECIDED pending M1 evidence; audit recommendation (a)
-  for the aggregation/urgency core, selective incentives only.
+- **Status:** DECIDED — option (a) for the aggregation/urgency core
+  (implemented in M2: mandatory-max/voluntary-sum with thetaV/lambda_v,
+  urgency-fed courtesy/sync floors, desire-drop cancellation,
+  START_AND_EDGE low-speed booking, F14 infrastructure rejections);
+  incentive library remains selective (route/speed/stay-on-slow).
 - **Consequences:** (a) is the difference between "LMRS-inspired" and
   "LMRS"; several RDTE heuristics (return desire 0.7, impeded gate)
   would be replaced, requiring re-validation of overtake scenarios.
@@ -85,9 +92,12 @@ resolution before the milestone that depends on it).
 
 - **Context:** OTS `LaneSpeedLimits` supports time-of-day schedules;
   RDTE has static per-class limits only.
-- **Status:** UNDECIDED, deferred to M5. Rationale: no current game or
+- **Status:** DECIDED (not adopted). Rationale: no current game or
   research requirement identified; adds schedule evaluation to the hot
-  desired-speed path.
+  desired-speed path. Per-agent desired-speed overrides and per-class
+  static limits cover current needs; revisit only on a concrete
+  requirement. M5's conditional time-of-day item is therefore closed as
+  not-required.
 - **Consequences:** school-zone style game features would need either
   this or external desired-speed overrides (already supported per-agent).
 
@@ -97,7 +107,9 @@ resolution before the milestone that depends on it).
   not wired in default LMRS; RDTE has dwell-only stops. Kombis with
   schedules/routes are culturally central to a Zimbabwean setting,
   but gameplay may be served by dwell stops + scripting.
-- **Status:** UNDECIDED — blocks only the PT part of M4.
+- **Status:** DECIDED — yes (implemented in M4): deterministic timetable
+  departures (`PtSchedule`) on top of dwell `StopArea`s, with
+  blocked-departure retry/counting. No passenger model (game fidelity).
 - **Consequences:** if adopted: line/schedule data model, departure
   priority (BusStopConflictRule analogue), passenger exchange stub.
   If rejected: dwell stops remain the PT ceiling, documented.
@@ -107,8 +119,11 @@ resolution before the milestone that depends on it).
 - **Context:** OTS OD matrices + split fractions + probabilistic
   routes serve transport-planning reuse. A game world may only need
   scripted generators (present) with distributions (M4 first half).
-- **Status:** UNDECIDED. Rationale: "reusable engine" mission argues
-  for OD; cost is L and it depends on import (M3) first.
+- **Status:** DECIDED — yes, minimal game-fidelity OD (implemented in
+  M4 after M3 import): per-cell exponential demand on independent RNG
+  streams with Dijkstra routes at spawn and explicit unreachable-route
+  failures. Equilibrium assignment / time-varying matrices remain out of
+  scope until a transport-planning requirement exists.
 - **Consequences:** M4 is splittable: distributions/headways/presets
   proceed regardless; OD proper waits for this decision.
 

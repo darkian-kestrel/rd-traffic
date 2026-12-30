@@ -8,7 +8,7 @@ The project aims to bring established traffic-flow research and microscopic simu
 
 Rather than mechanically porting an existing Java framework, the engine reimplements relevant simulation concepts and algorithms using native C++ architecture, with an emphasis on performance, deterministic execution, extensibility and integration flexibility.
 
-> **Development status:** Working native core implemented and tested (see "Implemented" below). The simulation core is C++20 with no third-party dependencies: directed lane networks with junctions, roundabouts and pedestrian crossings; IDM/IDM+ car following with LMRS-style relaxation, gap acceptance and lane changing; traffic lights and priority conflicts; six road-user classes; deterministic fixed-step simulation with fidelity levels; and a narrow C ABI for bindings. Left-hand traffic is exercised by the test suite alongside right-hand traffic. **Coverage audit (ticket 001):** RDTE is *not* an OTS port — see [`docs/audits/OTS_COVERAGE_AUDIT.md`](docs/audits/OTS_COVERAGE_AUDIT.md), the coverage matrix, and [`ROADMAP.md`](ROADMAP.md) for exactly what matches OTS, what is partial/omitted, and what comes next.
+> **Development status:** Roadmap M1–M7 complete (see "Implemented" below and the evidence ledger in [`ROADMAP.md`](ROADMAP.md)). The simulation core is C++20 with no third-party dependencies: directed lane networks with junctions, roundabouts and pedestrian crossings; network import/export (`RDTE-NETWORK 1`) with a general conflict generator; IDM/IDM+ car following with LMRS-style relaxation, Desire/Urgency aggregation, gap acceptance and lane changing; OD demand and scheduled PT; detectors/KPI/replication; traffic lights and priority conflicts; nine road-user classes; deterministic fixed-step simulation with fidelity levels; and a versioned C ABI (v3) with stable id-based state export for the Godot adapter contract. Left-hand traffic is exercised by the test suite alongside right-hand traffic. **Coverage audit (ticket 001):** RDTE is *not* an OTS port — see [`docs/audits/OTS_COVERAGE_AUDIT.md`](docs/audits/OTS_COVERAGE_AUDIT.md) and the coverage matrix for exactly what matches OTS and what deliberately differs.
 
 ---
 
@@ -245,23 +245,43 @@ Design documentation: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md),
   pedestrian crossings. Handedness (left/right) is network configuration.
 - Behaviour: IDM / IDM+ / IDM+multi car following with OTS defaults;
   dynamic/LMRS/static headway relaxation; relaxed and informed gap
-  acceptance (second-lane-changer term not yet implemented — see audit);
-  route/speed/stay-on-slow-lane lane-change incentives with
-  courtesy braking; speed-limit transitions; traffic-light stopping
-  (incl. yellow dilemma rule); yield/stop/all-stop conflict handling with
-  junction-box entry discipline; bus/kombi stops with dwell times.
+  acceptance including the second-lane-changer term; Desire/Urgency
+  aggregation (mandatory max, voluntary sum, thetaV/lambda_v) with
+  urgency-fed courtesy/sync floors, desire-drop cancellation,
+  START_AND_EDGE low-speed lane booking and branch-aware fork perception;
+  route/speed/stay-on-slow-lane incentives; speed-limit transitions;
+  traffic-light stopping (incl. yellow dilemma rule); yield/stop/all-stop
+  conflict handling with junction-box entry discipline; bus/kombi stops
+  with dwell times and scheduled PT timetables.
 - Road users: car, bus, kombi (minibus), truck, motorcycle, bicycle,
-  pedestrian presets with per-class capabilities and lane restrictions.
+  pedestrian, van, emergency and moped presets with per-class
+  capabilities and lane restrictions.
+- Demand: typed distribution samplers (normal/lognormal/triangular/
+  uniform/exponential/discrete) on independent RNG streams, generator
+  headway kinds with per-spawn speed variation, and OD demand cells with
+  Dijkstra routes (unreachable destinations fail explicitly).
+- Network interchange: dependency-free `RDTE-NETWORK 1` import/export with
+  stable external ids, handedness as configuration, line-numbered
+  diagnostics (no partial networks), a general conflict generator for
+  arbitrary lane networks, and Bezier/clothoid curve samplers.
 - Runtime: deterministic fixed-step simulation (snapshot-based decisions),
-  generators with seeded RNG streams, detectors, statistics, three
-  fidelity levels by distance to a focus point, safety clamp with counters.
-- Integration: C++ API plus a narrow C ABI (`include/rdte/c_api.h`) for
-  future bindings (Godot adapter will use it); optional shared library.
-- Validation: unit + integration test suite (analytic IDM checks,
-  platooning, braking, signals, junctions in both handednesses, turning,
-  roundabouts, pedestrian crossings, merges, lane-change overtaking in
-  both handednesses, fidelity, determinism, C ABI), headless scenario
-  example, and highway/junction benchmarks.
+  generators/OD/PT with seeded streams, detectors with speed/occupancy
+  measurements, region indicators, completed-trip KPI (travel time,
+  delay, stops), replication/warm-up helper, three fidelity levels by
+  distance to a focus point (bounded-error tested), safety clamp with
+  counters, and a documented single-instance threading contract.
+- Integration: C++ API plus a versioned C ABI v3 (`include/rdte/c_api.h`):
+  stable id-based agent state with heading, braking-light and indicator
+  export, stable lane ids, traffic-light/generator access, and
+  network-file creation; optional shared library. A headless Godot-
+  consumer example (`examples/godot_consumer.cpp`, C ABI only) plus
+  `adapters/godot/README.md` form the M7 adapter contract evidence —
+  Godot itself is never a core dependency.
+- Validation: 480-test suite (analytic IDM/aggregation checks, platooning,
+  braking, signals, junctions/roundabouts/imports in both handednesses,
+  OD/PT, KPI/replication, threading, C ABI) passing on GCC 15.2 and
+  Clang 21 (incl. ASan+UBSan), headless scenario and consumer examples,
+  and highway/junction benchmarks with recorded machine/compiler.
 
 ---
 

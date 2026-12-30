@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <map>
 #include <sstream>
 
@@ -130,6 +131,7 @@ struct LaneDraft {
     std::map<GtuClass, Speed> limitsByClass;
     bool canChangeLeft = true;
     bool canChangeRight = true;
+    double lateralOffset = 0.0;
     int line = 0;
 };
 
@@ -237,6 +239,14 @@ ImportResult parseNetworkText(const std::string& text) {
             } else if (dir == "successor") successors.push_back(Rel{toks[1], toks[2], lineNo});
             else if (dir == "leftneighbour") leftNeighbours.push_back(Rel{toks[1], toks[2], lineNo});
             else rightNeighbours.push_back(Rel{toks[1], toks[2], lineNo});
+        } else if (dir == "offset") {
+            double v = 0;
+            auto it = toks.size() == 3 ? laneIndex.find(toks[1]) : laneIndex.end();
+            if (it == laneIndex.end() || !parseDouble(toks[2], v)) {
+                errAt(lineNo, "offset expects <laneId> <lateralOffset>");
+            } else {
+                drafts[it->second].lateralOffset = v;
+            }
         } else if (dir == "lanechange") {
             long long v = 0;
             auto it = toks.size() == 4 ? laneIndex.find(toks[1]) : laneIndex.end();
@@ -296,6 +306,7 @@ ImportResult parseNetworkText(const std::string& text) {
         return static_cast<LaneId>(it->second);
     };
     auto resolveNode = [&](const std::string& id, int ln) -> NodeId {
+        if (id == "-") return kNoNode; // explicit "no node" (exported for node-less lanes)
         auto it = nodeIndex.find(id);
         if (it == nodeIndex.end()) {
             errAt(ln, "lane references unknown node '" + id + "'");
@@ -322,6 +333,7 @@ ImportResult parseNetworkText(const std::string& text) {
         lane.linkPriority = d.linkPriority;
         lane.canChangeLeft = d.canChangeLeft;
         lane.canChangeRight = d.canChangeRight;
+        lane.lateralOffset = d.lateralOffset;
         net.addLane(std::move(lane));
     }
     for (auto& r : successors) {
@@ -366,8 +378,12 @@ ImportResult loadNetworkFile(const std::string& path) {
 
 std::string exportNetworkText(const Network& net) {
     std::ostringstream out;
+    out << std::setprecision(17); // full double round-trip fidelity for ids/geometry/topology
     out << "RDTE-NETWORK 1\n";
-    out << "name " << net.name() << "\n";
+    std::string safeName = net.name();
+    for (char& ch : safeName) if (ch == ' ' || ch == '\t') ch = '_'; // format is token-based
+    if (safeName.empty()) safeName = "network";
+    out << "name " << safeName << "\n";
     out << "handedness " << (net.handedness() == Handedness::Left ? "left" : "right") << "\n";
     for (auto& n : net.nodes())
         out << "node " << n.id << " " << n.position.x << " " << n.position.y << " " << n.heading << "\n";
@@ -381,6 +397,7 @@ std::string exportNetworkText(const Network& net) {
             << " " << (l.speedLimitEnforced ? 1 : 0) << " " << l.allowedClasses << " "
             << linkPriorityName(l.linkPriority) << "\n";
         for (auto& p : l.centreline.points()) out << "point " << l.id << " " << p.x << " " << p.y << "\n";
+        if (l.lateralOffset != 0.0) out << "offset " << l.id << " " << l.lateralOffset << "\n";
         if (!l.canChangeLeft) out << "lanechange " << l.id << " left 0\n";
         if (!l.canChangeRight) out << "lanechange " << l.id << " right 0\n";
         for (auto& kv : l.speedLimitsByClass)
@@ -398,11 +415,12 @@ std::string exportNetworkText(const Network& net) {
             if (nb >= 0 && static_cast<std::size_t>(nb) < net.lanes().size())
                 out << "rightneighbour " << l.id << " " << net.lanes()[nb].id << "\n";
     }
+    std::size_t conflictIdx = 0;
     for (auto& c : net.conflicts()) {
         auto* la = net.lane(c.laneA);
         auto* lb = net.lane(c.laneB);
         if (!la || !lb) continue;
-        out << "conflict " << (c.id.empty() ? "conflict" : c.id) << " " << la->id << " " << c.sA << " " << lb->id
+        out << "conflict " << (c.id.empty() ? ("conflict" + std::to_string(conflictIdx++)) : c.id) << " " << la->id << " " << c.sA << " " << lb->id
             << " " << c.sB << " " << conflictTypeName(c.type) << " " << conflictPriorityName(c.priorityA) << " "
             << conflictPriorityName(c.priorityB) << "\n";
     }

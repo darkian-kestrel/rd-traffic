@@ -6,7 +6,8 @@
 Units / geometry / RNG            (rdte/units.hpp, geometry.hpp, rng.hpp)
  _driver params + vehicle classes (driver_params.hpp)
 Car-following core                (car_following.hpp — pure functions)
-Network                           (network.hpp/.cpp — nodes, lanes, conflicts)
+Network                           (network.hpp/.cpp — nodes, lanes, conflicts; general conflict generator)
+Network import/export           (network_import.hpp/.cpp — RDTE-NETWORK 1 text format, no dependencies)
 Routing                         (routing.hpp — Dijkstra over lanes)
 Builders                          (builders.hpp, builders_roundabout.cpp)
 Traffic control                   (traffic_control.hpp — signals as pure functions of time)
@@ -71,10 +72,14 @@ signal state has no scheduling-order ambiguity.
 - Longitudinal position `s` is the **front bumper** position along the booked
   lane. An agent occupies `[s − length, s]`. Net gap to a leader is
   `leaderRear − egoFront` along the perceived path.
-- Perception is a **single navigation path**: leaders are searched along the
-  agent's route (or straightest-successor chain), across lane boundaries, up
-  to the look-ahead distance. Adjacent-lane neighbours are found by mapping
-  the ego position into the target lane by relative arc length.
+- Perception follows the agent's route (or straightest-successor chain),
+  across lane boundaries, up to the look-ahead distance, and is
+  branch-aware at genuine downstream forks (successor lanes without
+  pairwise conflicts): leaders on every fork branch are considered,
+  closest first; at the ego's own booked lane the single committed
+  successor is used, so a stopped vehicle on a diverging branch cannot
+  halt the ego forever. Adjacent-lane positions are mapped by true
+  geometric projection onto the target centreline.
 - Lane changes are one lane at a time, over `lcDur` seconds, booked on the
   origin lane until progress ≥ 0.5. While changing, the agent follows leaders
   in both lanes. A lane change is cancelled before the edge if a vehicle is
@@ -97,11 +102,26 @@ the default (disabled) is full fidelity for everyone.
   generator streams are independent of each other and of agent count.
 - Same seed + same scenario ⇒ bit-identical trajectories (tested).
 
+## Threading contract
+
+A single `Simulation` (and a single C ABI `rdte_sim`) instance is **not**
+internally synchronized: all calls on one instance must be serialized by
+the caller (e.g. the game main thread). Distinct instances share no
+mutable state and may be stepped concurrently from different threads —
+verified by `testThreadingContract` (concurrent instances are
+bit-identical to sequential runs). This contract is stated in
+`include/rdte/c_api.h` and is part of the M7 adapter contract.
+
 ## Known limitations (current)
 
-- Perception follows one navigation path; OTS's full lane-structure
-  reachability (leaders on diverging branches, second-lane lane changers in
-  gap acceptance) is only approximated (see MODELS.md).
+- Perception is branch-aware at downstream forks and second-lane lane
+  changers are checked in gap acceptance, but OTS's full lane-structure
+  reachability (provenance-tracked `ALL_BRANCHES` perception categories)
+  is approximated by the snapshot queries (see MODELS.md).
+- OD demand is per-cell exponential with Dijkstra routes (no equilibrium
+  assignment or time-varying OD matrices); scheduled PT is a deterministic
+  timetable with dwell stops (no passenger model) — deliberate game-fidelity
+  simplifications, see MODELS.md.
 - Junction approaches support multiple lanes with lane-specific movements
   (see NETWORK.md), but turning connectors all enter the exit lane with the
   same index-from-slow as the approach lane (no lane-choice optimisation on

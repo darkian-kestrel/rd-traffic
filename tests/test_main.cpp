@@ -1,10 +1,14 @@
 #include "rdte/builders.hpp"
 #include "rdte/c_api.h"
+#include "rdte/network_import.hpp"
 #include "rdte/routing.hpp"
 #include "rdte/simulation.hpp"
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <set>
+#include <thread>
+#include <tuple>
 
 using namespace rdte;
 
@@ -578,6 +582,15 @@ static void testFidelity() {
     CHECK(F && L && F->s < L->s, "low-fidelity follower still behind");
     CHECK(F && F->fidelityLevel == Fidelity::Low, "far agent is Low fidelity");
     CHECK(sim.stats().safetyInterventions == 0, "no interventions under fidelity");
+    // Bounded-error staleness (M6/K3): under Low fidelity (decisions every
+    // 5 steps, capped perception) the follower must settle into a sane
+    // following state behind the 20 m/s leader — no overlap, no runaway gap,
+    // speed matched within a few m/s.
+    if (F && L) {
+        double gap = (L->s - L->characteristics.length.si()) - F->s;
+        CHECK(gap > 0.0 && gap < 90.0, "low-fidelity following gap bounded (no overlap/runaway)");
+        CHECK(std::fabs(F->speed.si() - L->speed.si()) < 3.0, "low-fidelity follower speed matched to leader");
+    }
 }
 
 static void testTurningJunction() {
@@ -1523,7 +1536,7 @@ static void testM4M5() {
     }
     section("M7: C ABI id query + braking lights + ABI version");
     {
-        CHECK(rdte_abi_version() == 2, "C ABI version 2");
+        CHECK(rdte_abi_version() == 3, "C ABI version 3 (ext state, lane ids, signal/generator/file access)");
         rdte_sim* s = rdte_create(0.5, 0);
         CHECK(s != nullptr, "C ABI create for id query");
         int lane = rdte_add_straight_lane(s, "main", 0, 0, 3000, 0, 3.5, 100, allClassMask());
@@ -1612,6 +1625,555 @@ static void testM2Perception() {
     CHECK(informed.first, "INFORMED: ego does not initiate beside second-lane changer with unsafe gap");
 }
 
+// M2: Desire/Urgency aggregation exact algebra (OTS LmrsUtil.getThetaV).
+static void testDesireAggregation() {
+    section("M2: desire/urgency aggregation");
+    DriverParams p{};
+    // thetaV: 1 at/below dSync, linear to 0 at dCoop for opposing signs, 1 same-sign.
+    CHECK_APPROX(thetaV(0.3, -0.5, p.dSync, p.dCoop), 1.0, 1e-12, "thetaV=1 below dSync");
+    CHECK_APPROX(thetaV(0.9, -0.5, p.dSync, p.dCoop), 0.0, 1e-12, "thetaV=0 above dCoop opposing");
+    CHECK_APPROX(thetaV(0.9, 0.5, p.dSync, p.dCoop), 1.0, 1e-12, "thetaV=1 same sign above dCoop");
+    double mid = 0.5 * (p.dSync + p.dCoop);
+    CHECK_APPROX(thetaV(mid, -0.4, p.dSync, p.dCoop), 0.5, 1e-12, "thetaV linear midpoint");
+    // Aggregation: desire = mandatory + lambdaV*thetaV*voluntary; urgency clamped to [0,desire].
+    auto agg = aggregateDesires(0.5, 0.0, 0.4, 0.9, p);
+    CHECK_APPROX(agg.desireLeft, 0.5 + thetaV(0.5, 0.4, p.dSync, p.dCoop) * 0.4, 1e-12, "aggregated desire left");
+    CHECK_APPROX(agg.desireRight, 0.9, 1e-12, "voluntary-only desire passes through");
+    CHECK_APPROX(agg.urgencyLeft, 0.5, 1e-12, "urgency = mandatory (within desire)");
+    CHECK_APPROX(agg.urgencyRight, 0.0, 1e-12, "voluntary-only urgency = 0 (OTS)");
+    auto aggNeg = aggregateDesires(-0.8, 0.0, -0.5, 0.0, p);
+    CHECK(aggNeg.desireLeft < 0.0 && aggNeg.urgencyLeft == 0.0, "negative desire has zero urgency");
+    // Urgency decel floor: -u*b0 below dCoop, -u*b at/above dCoop.
+    CHECK_APPROX(urgencyDecelFloor(0.5, p), -0.5 * p.b0.si(), 1e-12, "urgency floor uses b0 below dCoop");
+    CHECK_APPROX(urgencyDecelFloor(0.9, p), -0.9 * p.b.si(), 1e-12, "urgency floor uses b above dCoop");
+    CHECK_APPROX(urgencyDecelFloor(0.0, p), 0.0, 1e-12, "zero urgency floor is zero");
+}
+
+// M3: native network import (RDTE-NETWORK 1): parse, diagnostics, conflict
+// generation, export->import round-trip with stable ids, simulation of the
+// imported network in both handednesses.
+static void testNetworkImport() {
+    section("M3: network import");
+    const char* crossing = R"NET(
+RDTE-NETWORK 1
+name cross
+handedness left
+node w -500 0
+node e 500 0
+node s 0 -500
+node n 0 500
+lane ew w e 3.5 Road 60 0 511 none
+point ew -500 0
+point ew 500 0
+lane ns s n 3.5 Road 60 0 511 none
+point ns 0 -500
+point ns 0 500
+generateconflicts
+)NET";
+    auto res = parseNetworkText(crossing);
+    CHECK(res.ok(), "handcrafted LHT crossing network imports");
+    if (res.network) {
+        CHECK(res.network->handedness() == Handedness::Left, "handedness from file is configuration");
+        CHECK(res.network->laneId("ew") >= 0 && res.network->laneId("ns") >= 0, "external lane ids preserved");
+        CHECK(res.network->conflicts().size() >= 1, "generateconflicts registers the crossing conflict");
+        if (!res.network->conflicts().empty()) {
+            auto& c = res.network->conflicts().front();
+            CHECK_APPROX(c.sA, 500.0, 0.6, "generated conflict sA at crossing");
+            CHECK_APPROX(c.sB, 500.0, 0.6, "generated conflict sB at crossing");
+        }
+    }
+    // Malformed inputs fail explicitly with line diagnostics and no network.
+    auto badHeader = parseNetworkText("node a 0 0\n");
+    CHECK(!badHeader.ok() && !badHeader.network && !badHeader.errors.empty(), "missing header rejected explicitly");
+    auto badRef = parseNetworkText("RDTE-NETWORK 1\nlane x n1 n2 3.5 Road -1 0 511 none\npoint x 0 0\npoint x 10 0\n");
+    CHECK(!badRef.ok() && !badRef.network, "unknown node reference rejected (no partial network)");
+    auto dupLane = parseNetworkText(
+        "RDTE-NETWORK 1\nnode a 0 0\nnode b 10 0\nlane x a b 3.5 Road -1 0 511 none\npoint x 0 0\npoint x 10 0\n"
+        "lane x a b 3.5 Road -1 0 511 none\npoint x 0 0\npoint x 10 0\n");
+    CHECK(!dupLane.ok() && !dupLane.network, "duplicate lane id rejected");
+    // Round-trip a builder-made LHT junction: ids/topology stable, simulates clean.
+    for (Handedness hand : {Handedness::Left, Handedness::Right}) {
+        Network net("roundtrip", hand);
+        JunctionOptions opts;
+        opts.trafficLights = false;
+        auto j = buildFourWayJunction(net, "j", {0, 0}, opts);
+        auto errors = net.validate();
+        CHECK(errors.empty(), hand == Handedness::Left ? "builder LHT junction valid before export" : "builder RHT junction valid before export");
+        std::string text = exportNetworkText(net);
+        auto back = parseNetworkText(text);
+        CHECK(back.ok(), hand == Handedness::Left ? "LHT junction export reimports" : "RHT junction export reimports");
+        if (back.network) {
+            CHECK(back.network->handedness() == hand, "round-trip preserves handedness");
+            CHECK(back.network->lanes().size() == net.lanes().size(), "round-trip preserves lane count");
+            CHECK(back.network->conflicts().size() == net.conflicts().size(), "round-trip preserves conflict count");
+            bool idsStable = true;
+            for (auto& l : net.lanes())
+                if (back.network->laneId(l.id) < 0) idsStable = false;
+            CHECK(idsStable, "round-trip preserves every external lane id");
+            // Simulate the imported network: routed vehicles through the junction.
+            std::vector<LaneId> route = findRoute(*back.network, j.approach[0], j.exit[2], GtuClass::Car);
+            CHECK(!route.empty(), "imported junction is routable");
+            Simulation sim(std::move(*back.network), SimulationConfig{}, 21);
+            AgentSpec spec;
+            spec.characteristics = carCharacteristics();
+            spec.lane = j.approach[0];
+            spec.s = 10;
+            spec.speed = Speed::kmh(50);
+            spec.route = route;
+            spec.destinationLane = j.exit[2];
+            auto id = sim.addAgent(spec);
+            CHECK(id.has_value(), "agent spawns on imported network");
+            sim.runSteps(400);
+            CHECK(sim.stats().safetyInterventions == 0, "imported junction simulation: 0 safety interventions");
+            CHECK(sim.stats().finished >= 1, "imported junction simulation: vehicle completes trip");
+        }
+    }
+    // Curve sampling (A6): cubic Bezier endpoints/midpoint, clothoid shape.
+    auto cubic = sampleCubicBezier({0, 0}, {0, 10}, {10, 10}, {10, 0}, 8);
+    CHECK(cubic.size() == 9, "cubic Bezier sample count");
+    CHECK_APPROX(cubic.front().x, 0.0, 1e-12, "cubic Bezier starts at P0");
+    CHECK_APPROX(cubic.back().x, 10.0, 1e-12, "cubic Bezier ends at P3");
+    CHECK_APPROX(cubic[4].x, 5.0, 1e-9, "cubic Bezier midpoint x symmetric");
+    CHECK_APPROX(cubic[4].y, 7.5, 1e-9, "cubic Bezier midpoint y 7.5");
+    auto cloth = sampleClothoid({0, 0}, 0.0, 0.0, 0.001, 100.0, 10.0);
+    CHECK(cloth.size() >= 10, "clothoid sampled points");
+    // Heading at s=100 is rate*s^2/2 = 5 rad; endpoint must have curved strongly (+y, -x trend).
+    CHECK(cloth.back().y > 20.0, "clothoid curves toward +y under positive curvature rate");
+    // Roundabout export/import + simulation.
+    {
+        Network net("rt-import", Handedness::Left);
+        RoundaboutOptions ropts;
+        ropts.armLength = 150.0;
+        ropts.radius = 14.0;
+        ropts.speedLimit = Speed::kmh(50);
+        auto rb = buildRoundabout(net, "rb", {0, 0}, ropts);
+        auto back = parseNetworkText(exportNetworkText(net));
+        CHECK(back.ok(), "LHT roundabout export reimports");
+        if (back.network) {
+            Simulation sim(std::move(*back.network), SimulationConfig{}, 31);
+            AgentSpec spec;
+            spec.characteristics = carCharacteristics();
+            spec.lane = rb.approach[0];
+            spec.s = 5;
+            spec.speed = Speed::kmh(30);
+            spec.destinationLane = rb.exit[2];
+            spec.route = findRoute(sim.network(), rb.approach[0], rb.exit[2], GtuClass::Car);
+            auto id = sim.addAgent(spec);
+            CHECK(id.has_value(), "agent spawns on imported roundabout");
+            sim.runSteps(600);
+            CHECK(sim.stats().safetyInterventions == 0, "imported roundabout: 0 safety interventions");
+            CHECK(sim.stats().finished >= 1, "imported roundabout: vehicle completes trip");
+        }
+    }
+}
+
+// M2/G1: branch-aware leader perception at a genuine fork (no conflicts
+// between branches). Routeless ego sees the stopped vehicle on the other
+// branch and slows on the approach; routed ego follows only its branch.
+static void testBranchPerception() {
+    section("M2: branch-aware perception (fork)");
+    auto buildFork = []() {
+        Network net("fork", Handedness::Right);
+        auto n0 = getOrCreateNode(net, "f.n0", {0, 0});
+        auto n1 = getOrCreateNode(net, "f.n1", {100, 0});
+        auto nA = getOrCreateNode(net, "f.nA", {900, 0});
+        auto nB = getOrCreateNode(net, "f.nB", {500, 200});
+        auto nB2 = getOrCreateNode(net, "f.nB2", {900, 200});
+        LaneId approach = addLaneWithPoints(net, "f.approach", n0, n1, {{0, 0}, {100, 0}}, 3.5, 0.0, LaneKind::Road, Speed::kmh(100), allClassMask());
+        auto nM = getOrCreateNode(net, "f.nM", {140, 0});
+        LaneId mid = addLaneWithPoints(net, "f.mid", n1, nM, {{100, 0}, {140, 0}}, 3.5, 0.0, LaneKind::Road, Speed::kmh(100), allClassMask());
+        LaneId branchA = addLaneWithPoints(net, "f.A", nM, nA, {{140, 0}, {900, 0}}, 3.5, 0.0, LaneKind::Road, Speed::kmh(100), allClassMask());
+        LaneId branchB = addLaneWithPoints(net, "f.B", nM, nB, {{140, 0}, {500, 200}}, 3.5, 0.0, LaneKind::Road, Speed::kmh(100), allClassMask());
+        LaneId branchB2 = addLaneWithPoints(net, "f.B2", nB, nB2, {{500, 200}, {900, 200}}, 3.5, 0.0, LaneKind::Road, Speed::kmh(100), allClassMask());
+        net.addSuccessor(approach, mid);
+        net.addSuccessor(mid, branchA);
+        net.addSuccessor(mid, branchB);
+        net.addSuccessor(branchB, branchB2);
+        return std::tuple<Network, LaneId, LaneId, LaneId, LaneId>{std::move(net), approach, mid, branchA, branchB};
+    };
+    auto runFork = [&](bool routed) {
+        auto [net, approach, mid, branchA, branchB] = buildFork();
+        Simulation sim(std::move(net), SimulationConfig{}, 41);
+        AgentSpec stopped;
+        stopped.characteristics = carCharacteristics();
+        stopped.lane = branchB;
+        stopped.s = 4.5; // just beyond the fork on branch B (rear 0.3 m past split)
+        stopped.speed = Speed{0};
+        stopped.desiredSpeedOverride = Speed{0}; // held stopped
+        CHECK(sim.addAgent(stopped).has_value(), "fork stopped vehicle spawns");
+        AgentSpec ego;
+        ego.characteristics = carCharacteristics();
+        ego.lane = approach;
+        ego.s = 10;
+        ego.speed = Speed::kmh(54);
+        if (routed) {
+            ego.route = {approach, mid, branchA};
+            ego.destinationLane = branchA;
+        }
+        auto egoId = sim.addAgent(ego);
+        CHECK(egoId.has_value(), "fork ego spawns");
+        double minSpeedOnApproach = 1e9;
+        bool leftApproach = false;
+        for (int step = 0; step < 600; ++step) {
+            sim.step();
+            auto* a = egoId ? sim.findAgent(*egoId) : nullptr;
+            if (!a) break;
+            if (a->lane == approach) minSpeedOnApproach = std::min(minSpeedOnApproach, a->speed.si());
+            else leftApproach = true;
+            if (leftApproach && step > 5) break;
+        }
+        (void)branchB;
+        return std::pair<double, bool>{minSpeedOnApproach, leftApproach};
+    };
+    auto routeless = runFork(false);
+    CHECK(routeless.second, "routeless ego eventually takes a branch");
+    CHECK(routeless.first < 13.8, "branch-aware: routeless ego slows on approach for stopped vehicle on downstream other branch");
+    auto routed = runFork(true);
+    CHECK(routed.second, "routed ego takes its branch");
+    CHECK(routed.first > 14.0, "routed ego does not brake for the other branch");
+}
+
+// M4: OD demand + scheduled PT semantics.
+static void testOdAndPt() {
+    section("M4: OD demand + scheduled PT");
+    auto makeOdSim = [](uint64_t seed, LaneId* lane0Out, LaneId* lane1Out) {
+        Network net("od", Handedness::Right);
+        auto n0 = getOrCreateNode(net, "od.n0", {0, 0});
+        auto n1 = getOrCreateNode(net, "od.n1", {1200, 0});
+        auto n2 = getOrCreateNode(net, "od.n2", {2400, 0});
+        LaneId l0 = addLaneWithPoints(net, "od.l0", n0, n1, {{0, 0}, {1200, 0}}, 3.5, 0.0, LaneKind::Road, Speed::kmh(100), allClassMask());
+        LaneId l1 = addLaneWithPoints(net, "od.l1", n1, n2, {{1200, 0}, {2400, 0}}, 3.5, 0.0, LaneKind::Road, Speed::kmh(100), allClassMask());
+        net.addSuccessor(l0, l1);
+        if (lane0Out) *lane0Out = l0;
+        if (lane1Out) *lane1Out = l1;
+        return Simulation(std::move(net), SimulationConfig{}, seed);
+    };
+    {
+        LaneId l0 = kNoLane, l1 = kNoLane;
+        auto sim = makeOdSim(77, &l0, &l1);
+        OdCell cell;
+        cell.id = "odcell";
+        cell.originLane = l0;
+        cell.destinationLane = l1;
+        cell.characteristics = carCharacteristics();
+        cell.meanHeadwaySec = 5.0;
+        cell.spawnSpeedKmh = 80;
+        sim.addOdDemand(cell);
+        // Unreachable cell (destination behind origin) must fail explicitly.
+        OdCell bad;
+        bad.id = "badcell";
+        bad.originLane = l1;
+        bad.destinationLane = l0;
+        bad.characteristics = carCharacteristics();
+        bad.meanHeadwaySec = 5.0;
+        sim.addOdDemand(bad);
+        sim.runUntil(200.0);
+        auto& od = sim.odDemands();
+        CHECK(od[0].spawned >= 25 && od[0].spawned <= 60, "OD cell spawn count within exponential tolerance for 5 s mean over 200 s");
+        CHECK(od[1].spawned == 0 && od[1].failedRoutes > 0, "unreachable OD destination fails explicitly, spawns nothing");
+        CHECK(sim.stats().odSpawned == od[0].spawned, "OD stats count spawns");
+        CHECK(sim.stats().odFailedRoutes > 0, "OD stats count failed routes");
+        auto sim2 = makeOdSim(77, &l0, &l1);
+        OdCell cell2 = cell;
+        sim2.addOdDemand(cell2);
+        sim2.runUntil(200.0);
+        CHECK(sim2.odDemands()[0].spawned == od[0].spawned, "OD demand deterministic for same seed");
+        sim.runUntil(400.0);
+        CHECK(sim.stats().finished >= 5, "OD vehicles complete routed trips to destination");
+        CHECK(sim.stats().safetyInterventions == 0, "OD scenario: 0 safety interventions");
+    }
+    {
+        LaneId l0 = kNoLane, l1 = kNoLane;
+        auto sim = makeOdSim(78, &l0, &l1);
+        PtSchedule pt;
+        pt.id = "kombi-line-1";
+        pt.lane = l0;
+        pt.characteristics = kombiCharacteristics();
+        pt.spawnSpeedKmh = 60;
+        pt.destinationLane = l1;
+        pt.firstDepartureTime = 10.0;
+        pt.headwaySec = 30.0;
+        sim.addPtSchedule(pt);
+        sim.runUntil(105.0);
+        CHECK(sim.ptSchedules()[0].departures >= 3, "scheduled PT departs at 10/40/70 s slots");
+        CHECK(sim.stats().scheduledDepartures == sim.ptSchedules()[0].departures, "PT stats count departures");
+        bool slotTimes = false;
+        for (auto& a : sim.agents()) {
+            if (a.cls() != GtuClass::Bus) continue;
+            double t = a.spawnTime;
+            for (double slot : {10.0, 40.0, 70.0, 100.0})
+                if (t >= slot - 1e-9 && t <= slot + 2.0) slotTimes = true;
+        }
+        CHECK(slotTimes, "PT departures occur at timetable slots (within entry-gap retry)");
+    }
+    {
+        // Blocked entry: departure delayed and counted, never dropped silently.
+        LaneId lane;
+        auto sim = makeSingleLaneSim(3000, Speed::kmh(100), Handedness::Right, &lane);
+        AgentSpec blocker;
+        blocker.characteristics = carCharacteristics();
+        blocker.lane = lane;
+        blocker.s = 20;
+        blocker.speed = Speed{0};
+        blocker.desiredSpeedOverride = Speed{0};
+        CHECK(sim.addAgent(blocker).has_value(), "PT blocker spawns at entry");
+        PtSchedule pt;
+        pt.id = "blocked-line";
+        pt.lane = lane;
+        pt.characteristics = busCharacteristics();
+        pt.spawnSpeedKmh = 50;
+        pt.firstDepartureTime = 5.0;
+        pt.headwaySec = 30.0;
+        sim.addPtSchedule(pt);
+        sim.runUntil(40.0);
+        CHECK(sim.ptSchedules()[0].departures == 0, "blocked PT departure does not spawn through blocker");
+        CHECK(sim.ptSchedules()[0].missedAttempts > 0, "blocked PT departure counted as missed attempts (retry)");
+        CHECK(sim.stats().scheduledMissedAttempts > 0, "PT missed attempts in stats");
+    }
+}
+
+// M5: space-time region indicators with analytic expectations.
+static void testRegionStats() {
+    section("M5: region indicators");
+    LaneId lane;
+    auto sim = makeSingleLaneSim(3000, Speed::kmh(100), Handedness::Right, &lane);
+    auto spawnAt = [&](double s, double v) {
+        AgentSpec spec;
+        spec.characteristics = carCharacteristics();
+        spec.lane = lane;
+        spec.s = s;
+        spec.speed = Speed{v};
+        spec.desiredSpeedOverride = Speed{v};
+        return sim.addAgent(spec);
+    };
+    CHECK(spawnAt(100, 10).has_value(), "region vehicle A spawns");
+    CHECK(spawnAt(200, 20).has_value(), "region vehicle B spawns");
+    CHECK(spawnAt(2000, 30).has_value(), "region vehicle C spawns outside segment");
+    auto rs = sim.regionStats(lane, 0.0, 500.0);
+    CHECK(rs.count == 2, "region count == vehicles overlapping segment");
+    CHECK_APPROX(rs.meanSpeedKmh, 54.0, 1e-9, "region mean speed = mean(10,20) m/s in km/h");
+    CHECK_APPROX(rs.densityPerKm, 4.0, 1e-9, "region density = 2 veh / 0.5 km");
+    auto empty = sim.regionStats(lane, 2500.0, 2900.0);
+    CHECK(empty.count == 0 && empty.meanSpeedKmh == 0.0 && empty.densityPerKm == 0.0, "empty region indicators are zero");
+}
+
+// M2 F14/F15/F16: infrastructure rejection, desire-drop cancellation,
+// START_AND_EDGE low-speed booking.
+static void testTacticalGuards() {
+    section("M2: F14 infra rejection");
+    {
+        Network net("f14", Handedness::Right);
+        auto road = buildTwoWayRoad(net, "hwy", {0, 0}, {2000, 0}, 2, 3.5, Speed::kmh(100));
+        LaneId slowLane = kNoLane, fastLane = kNoLane;
+        for (auto id : road.aToB) {
+            if (net.lanesFromSlowSide(id) == 0) slowLane = id;
+            else fastLane = id;
+        }
+        Simulation sim(std::move(net), SimulationConfig{}, 51);
+        for (LaneId l : {slowLane, fastLane}) {
+            TrafficLight light;
+            light.lane = l;
+            light.s = 700;
+            light.manualColor = TrafficLightColor::Red;
+            sim.addTrafficLight(light);
+        }
+        AgentSpec ego;
+        ego.characteristics = carCharacteristics();
+        ego.lane = fastLane;
+        ego.s = 620; // 80 m before red lights on both lanes, at 100 km/h
+        ego.speed = Speed::kmh(100);
+        auto egoId = sim.addAgent(ego);
+        CHECK(egoId.has_value(), "F14 ego spawns");
+        bool initiated = false;
+        for (int i = 0; i < 6; ++i) { // hard-braking phase: decel below -bCrit (verified in dev)
+            sim.step();
+            auto* a = egoId ? sim.findAgent(*egoId) : nullptr;
+            if (a && a->changingLane) initiated = true;
+        }
+        CHECK(!initiated, "F14: no lane-change initiation while red-light braking exceeds bCrit");
+    }
+    section("M2: F15 cancellation + F16 low-speed START booking");
+    {
+        Network net("f16", Handedness::Right);
+        auto road = buildTwoWayRoad(net, "hwy", {0, 0}, {3000, 0}, 2, 3.5, Speed::kmh(100));
+        LaneId slowLane = kNoLane;
+        for (auto id : road.aToB) if (net.lanesFromSlowSide(id) == 0) slowLane = id;
+        Simulation sim(std::move(net), SimulationConfig{}, 52);
+        AgentSpec truck;
+        truck.characteristics = truckCharacteristics();
+        truck.lane = slowLane;
+        truck.s = 400;
+        truck.speed = Speed::kmh(3);
+        truck.desiredSpeedOverride = Speed::kmh(3);
+        CHECK(sim.addAgent(truck).has_value(), "F16 slow leader spawns");
+        AgentSpec ego;
+        ego.characteristics = carCharacteristics();
+        ego.lane = slowLane;
+        ego.s = 384; // 4 m behind the slow leader's rear, already crawling (aGain ~ 1)
+        ego.speed = Speed::kmh(4);
+        auto egoId = sim.addAgent(ego);
+        CHECK(egoId.has_value(), "F16 ego spawns at crawling speed");
+        bool sawStartBooking = false;
+        bool sawChanging = false;
+        for (int i = 0; i < 200; ++i) {
+            sim.step();
+            auto* a = egoId ? sim.findAgent(*egoId) : nullptr;
+            if (!a) break;
+            if (a->changingLane) {
+                sawChanging = true;
+                if (a->lane != slowLane && a->laneChangeProgress < 0.4) sawStartBooking = true;
+                break;
+            }
+        }
+        CHECK(sawChanging, "F16: crawling ego initiates lane change behind slow leader");
+        CHECK(sawStartBooking, "F16: below 5 km/h booking switches at START (progress < 0.4)");
+    }
+    {
+        // F15: initiate a return to the slow lane, then place a slow vehicle
+        // ahead in the fast lane and a stopped vehicle in the slow-lane target
+        // gap: the manoeuvre must be cancelled pre-edge, not completed blindly.
+        Network net("f15", Handedness::Right);
+        auto road = buildTwoWayRoad(net, "hwy", {0, 0}, {3000, 0}, 2, 3.5, Speed::kmh(100));
+        LaneId slowLane = kNoLane, fastLane = kNoLane;
+        for (auto id : road.aToB) {
+            if (net.lanesFromSlowSide(id) == 0) slowLane = id;
+            else fastLane = id;
+        }
+        Simulation sim(std::move(net), SimulationConfig{}, 53);
+        AgentSpec ego;
+        ego.characteristics = carCharacteristics();
+        ego.lane = fastLane;
+        ego.s = 500;
+        ego.speed = Speed::kmh(80);
+        auto egoId = sim.addAgent(ego);
+        CHECK(egoId.has_value(), "F15 ego spawns in fast lane");
+        bool initiated = false;
+        for (int i = 0; i < 100 && !initiated; ++i) {
+            sim.step();
+            auto* a = egoId ? sim.findAgent(*egoId) : nullptr;
+            if (a && a->changingLane && a->laneChangeTarget == slowLane && a->laneChangeProgress < 0.3) initiated = true;
+        }
+        CHECK(initiated, "F15 ego initiates return to slow lane");
+        if (initiated) {
+            auto* a0 = sim.findAgent(*egoId);
+            AgentSpec blockSlow;
+            blockSlow.characteristics = carCharacteristics();
+            blockSlow.lane = slowLane;
+            blockSlow.s = a0->s + 2.0; // alongside/ahead in target lane: veto + desire drop
+            blockSlow.speed = Speed::kmh(10);
+            blockSlow.desiredSpeedOverride = Speed::kmh(10);
+            sim.addAgent(blockSlow);
+            bool cancelled = false;
+            for (int i = 0; i < 40; ++i) {
+                sim.step();
+                auto* a = sim.findAgent(*egoId);
+                if (!a) break;
+                if (!a->changingLane) { cancelled = true; break; }
+            }
+            auto* a1 = sim.findAgent(*egoId);
+            CHECK(cancelled, "F15: pre-edge lane change cancelled when target gap/desire collapses");
+            CHECK(a1 && a1->laneChangesCompleted == 0, "F15: cancelled change does not count as completed");
+        }
+    }
+}
+
+// M6: distinct Simulation instances are independent (threading contract):
+// concurrent stepping of two instances matches sequential stepping exactly.
+static void testThreadingContract() {
+    section("M6: threading contract (independent instances)");
+    auto make = [](uint64_t seed) {
+        Network net("thr", Handedness::Right);
+        LaneId lane = straightLane(net, "t", 6000, Speed::kmh(100));
+        Simulation sim(std::move(net), SimulationConfig{}, seed);
+        Generator gen;
+        gen.lane = lane;
+        gen.characteristics = carCharacteristics();
+        gen.meanHeadwaySec = 6.0;
+        gen.spawnSpeedKmh = 70;
+        sim.addGenerator(gen);
+        return sim;
+    };
+    auto ref = make(99);
+    ref.runSteps(300);
+    double refTime = ref.time();
+    uint64_t refFinished = ref.stats().finished;
+    double refFirstS = ref.agents().empty() ? -1 : ref.agents().front().s;
+    auto simA = make(99);
+    auto simB = make(99);
+    std::thread ta([&]() { simA.runSteps(300); });
+    std::thread tb([&]() { simB.runSteps(300); });
+    ta.join();
+    tb.join();
+    CHECK(simA.time() == refTime && simB.time() == refTime, "concurrent instances advance identically");
+    CHECK(simA.stats().finished == refFinished && simB.stats().finished == refFinished,
+          "concurrent instances finish identical counts");
+    double aFirstS = simA.agents().empty() ? -1 : simA.agents().front().s;
+    double bFirstS = simB.agents().empty() ? -1 : simB.agents().front().s;
+    CHECK(aFirstS == refFirstS && bFirstS == refFirstS, "concurrent trajectories bit-identical to sequential");
+}
+
+// M7: ABI v3 surface — extended state (heading/indicator), lane external
+// ids, traffic light / generator access, network-file creation.
+static void testAbiExt() {
+    section("M7: C ABI v3 extended surface");
+    rdte_sim* s = rdte_create(0.5, 1);
+    CHECK(s != nullptr, "ABI ext create LHT");
+    int slow = rdte_add_straight_lane(s, "ext.slow", 0, 0, 3000, 0, 3.5, 100, allClassMask());
+    int fast = rdte_add_straight_lane(s, "ext.fast", 0, 3.5, 3000, 3.5, 3.5, 100, allClassMask());
+    rdte_lane_left_neighbour(s, slow, fast);
+    rdte_lane_right_neighbour(s, fast, slow);
+    CHECK(rdte_lane_count(s) == 2, "lane count via ABI");
+    char buf[64] = {};
+    CHECK(rdte_lane_external_id(s, slow, buf, sizeof(buf)) == 1 && std::string(buf) == "ext.slow",
+          "stable lane external id via ABI");
+    CHECK(rdte_lane_external_id(s, 99, buf, sizeof(buf)) == 0, "invalid lane id query rejected");
+    int light = rdte_add_traffic_light(s, slow, 1500, 30, 3, 30, 0);
+    CHECK(light >= 0, "traffic light added via ABI");
+    CHECK(rdte_set_traffic_light_manual(s, light, 0) == 1, "manual red set via ABI");
+    CHECK(rdte_set_traffic_light_manual(s, light, 7) == 0, "invalid manual color rejected");
+    CHECK(rdte_set_traffic_light_manual(s, light, -1) == 1, "manual override cleared via ABI");
+    CHECK(rdte_add_generator(s, slow, 0, 8.0, 60.0) >= 0, "generator added via ABI");
+    CHECK(rdte_network_error_count(s) == 0, "ABI network validates clean");
+    int64_t truck = rdte_spawn_ex(s, slow, 500, 60, 2, "truck-1");
+    int64_t car = rdte_spawn_ex(s, slow, 440, 100, 0, "car-1");
+    CHECK(truck > 0 && car > 0, "spawn_ex with external ids");
+    bool sawIndicator = false, sawBrake = false;
+    double heading = 0;
+    for (int i = 0; i < 300; ++i) {
+        rdte_step(s, 1);
+        double ss = 0, vv = 0, x = 0, y = 0, h = 0;
+        int lane = -1, cls = -1, brake = 0, ind = 0;
+        if (rdte_agent_state_ext(s, car, &ss, &vv, &lane, &x, &y, &h, &cls, &brake, &ind) == 1) {
+            heading = h;
+            if (ind != 0) sawIndicator = true;
+            if (brake) sawBrake = true;
+        }
+    }
+    CHECK(sawIndicator, "indicator state exported while lane changing (ABI ext)");
+    CHECK(sawBrake, "braking state exported via ABI ext");
+    CHECK(std::fabs(heading) < 0.6, "heading exported eastbound via ABI ext");
+    rdte_destroy(s);
+    // Network-file creation path with failure handling.
+    Network net("abi-file", Handedness::Left);
+    LaneId lane = straightLane(net, "af", 2000, Speed::kmh(80));
+    (void)lane;
+    {
+        std::ofstream out("rdte_abi_test_network.txt");
+        out << exportNetworkText(net);
+    }
+    rdte_sim* fs = rdte_create_from_network_file("rdte_abi_test_network.txt", 0.5);
+    CHECK(fs != nullptr, "create_from_network_file succeeds on valid file");
+    if (fs) {
+        char b2[64] = {};
+        CHECK(rdte_lane_external_id(fs, 0, b2, sizeof(b2)) == 1 && std::string(b2) == "af.lane",
+              "imported lane id stable through ABI file creation");
+        rdte_destroy(fs);
+    }
+    CHECK(rdte_create_from_network_file("rdte_abi_test_network_missing.txt", 0.5) == nullptr,
+          "create_from_network_file returns NULL on missing file");
+    std::remove("rdte_abi_test_network.txt");
+}
+
 int main() {
     testUnitsGeometry();
     testCarFollowing();
@@ -1655,6 +2217,14 @@ int main() {
     testM1Semantics();
     testM4M5();
     testM2Perception();
+    testDesireAggregation();
+    testNetworkImport();
+    testBranchPerception();
+    testOdAndPt();
+    testRegionStats();
+    testTacticalGuards();
+    testThreadingContract();
+    testAbiExt();
     std::printf("rdte_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

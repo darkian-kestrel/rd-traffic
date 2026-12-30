@@ -102,6 +102,35 @@ Pedestrian crossings register a `PedestrianCrossing` conflict with the
 pedestrian holding `Priority`; vehicles `Yield`/`Stop` to a pedestrian
 inside or approaching the crossing area.
 
+## Network interchange (M3, decision D2 = native neutral format)
+
+Networks can be loaded from / saved to the dependency-free, line-oriented
+`RDTE-NETWORK 1` text format (`include/rdte/network_import.hpp`):
+
+- External ids for nodes, lanes and conflicts are preserved verbatim
+  (the Red Dust contract); `exportNetworkText` → `parseNetworkText`
+  round-trips ids, topology, handedness and geometry at full double
+  precision (tested on builder-made junctions in both handednesses and a
+  roundabout, which then simulate with 0 safety interventions).
+- Handedness is file configuration (`handedness left|right`), never baked
+  into geometry. Per-class speed limits, stripe permeability, lateral
+  offsets and explicit conflicts are all representable.
+- Malformed input fails explicitly: every problem is reported with its
+  line number and **no partial network is returned** — unknown references,
+  duplicate ids, missing centreline points and unknown directives are
+  errors, never silent drops.
+- `generateconflicts` runs the general conflict generator (M2/C6) for
+  arbitrary lane networks: centreline segment intersections between
+  non-neighbour lanes become Crossing/Merge/Split conflicts with
+  handedness-aware default priorities; normal successor continuations are
+  skipped. Converters from OpenDRIVE/OTS-XML/city data are expected to emit
+  this format; the engine stays dependency-free.
+- Curve fidelity: lanes store polylines. Converters sample native curves
+  to points at import time; RDTE provides the samplers
+  (`sampleQuadraticBezier`, `sampleCubicBezier`, `sampleClothoid` in
+  `geometry.hpp`, the OTS Bezier/clothoid analogues) with explicit segment
+  counts so fidelity is a testable choice.
+
 ## Routing
 
 `findRoute` is Dijkstra over lanes: successor edges cost the successor's

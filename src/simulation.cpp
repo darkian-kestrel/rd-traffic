@@ -157,6 +157,152 @@ int Simulation::addGenerator(Generator gen) {
     return static_cast<int>(generators_.size() - 1);
 }
 
+int Simulation::addOdDemand(OdCell cell) {
+    OdDemandState st;
+    st.cell = std::move(cell);
+    st.rngStreamId = nextOdStream_++;
+    st.rng.reseed(seed_, st.rngStreamId);
+    double w = std::max(1e-6, st.cell.rateWeight);
+    double mean = std::max(0.01, st.cell.meanHeadwaySec) / w;
+    st.nextDepartureTime = time_ + st.rng.exponential(mean);
+    odDemands_.push_back(std::move(st));
+    return static_cast<int>(odDemands_.size() - 1);
+}
+
+int Simulation::addPtSchedule(PtSchedule schedule) {
+    schedule.nextDepartureTime = schedule.firstDepartureTime;
+    if (schedule.nextDepartureTime < time_) {
+        // Advance to the first slot at/after now (timetable kept, past slots skipped).
+        if (schedule.headwaySec > 0) {
+            double k = std::ceil((time_ - schedule.nextDepartureTime) / schedule.headwaySec);
+            schedule.nextDepartureTime += k * schedule.headwaySec;
+        } else {
+            schedule.nextDepartureTime = time_;
+        }
+    }
+    ptSchedules_.push_back(std::move(schedule));
+    return static_cast<int>(ptSchedules_.size() - 1);
+}
+
+Simulation::RegionStats Simulation::regionStats(LaneId laneId, double s0, double s1) const {
+    RegionStats rs;
+    rs.segmentLengthM = std::max(0.0, s1 - s0);
+    double sumSpeed = 0.0;
+    for (const auto& a : agents_) {
+        if (a.finished || a.lane != laneId) continue;
+        double rear = a.rearS();
+        if (a.s > s0 && rear < s1) { // vehicle interval overlaps the segment
+            rs.count++;
+            sumSpeed += a.speed.si();
+        }
+    }
+    rs.meanSpeedKmh = rs.count > 0 ? (sumSpeed / static_cast<double>(rs.count)) * 3.6 : 0.0;
+    rs.densityPerKm = rs.segmentLengthM > 0 ? static_cast<double>(rs.count) / rs.segmentLengthM * 1000.0 : 0.0;
+    return rs;
+}
+
+double Simulation::agentHeading(const Agent& agent) const {
+    double centre = agent.s - agent.characteristics.length.si() * 0.5;
+    auto headingOn = [&](LaneId laneId, double frontS) {
+        auto* lane = network_.lane(laneId);
+        if (!lane) return 0.0;
+        double c = std::clamp(frontS - agent.characteristics.length.si() * 0.5, 0.0, lane->length);
+        return lane->headingAt(c);
+    };
+    (void)centre;
+    double h = headingOn(agent.lane, agent.s);
+    if (agent.changingLane && agent.laneChangeTarget != kNoLane) {
+        LaneId origin = agent.laneChangeOrigin != kNoLane ? agent.laneChangeOrigin : agent.lane;
+        double hO = headingOn(origin, agent.s);
+        double hT = headingOn(agent.laneChangeTarget, agent.s);
+        double f = smoothstep(agent.laneChangeProgress);
+        h = normalizedAngle(hO + angleDifference(hT, hO) * f).si();
+    }
+    return h;
+}
+
+double Simulation::agentHeading(uint64_t id) const {
+    auto* a = findAgent(id);
+    return a ? agentHeading(*a) : 0.0;
+}
+
+namespace {
+// Shared entry-gap + spawn used by OD demand and scheduled PT (mirrors the
+// generator entry rule: stopping-distance gap at spawn speed).
+bool trySpawnAtEntry(Simulation& sim, const VehicleCharacteristics& base, LaneId lane, double spawnSpeedKmh,
+                     const std::vector<LaneId>& route, std::optional<LaneId> dest) {
+    auto* lanePtr = sim.network().lane(lane);
+    if (!lanePtr) return false;
+    double spawnV = Speed::kmh(spawnSpeedKmh).si();
+    double bComfort = std::max(0.1, base.params.b.si());
+    double reqGap = base.params.s0.si() + spawnV * spawnV / (2.0 * bComfort);
+    // entryGapFree is a Simulation member; replicate its rule via addAgent
+    // overlap rejection plus an explicit leader-distance scan here.
+    double frontS = base.length.si();
+    for (const auto& a : sim.agents()) {
+        if (a.finished || a.lane != lane) continue;
+        if (a.rearS() >= frontS - 1e-9 && a.rearS() - frontS < reqGap) return false;
+        if (a.rearS() < frontS && a.frontS() > frontS - base.length.si() - reqGap) return false;
+    }
+    AgentSpec spec;
+    spec.characteristics = base;
+    spec.lane = lane;
+    spec.s = frontS;
+    spec.speed = Speed::kmh(spawnSpeedKmh);
+    spec.route = route;
+    spec.destinationLane = dest;
+    return sim.addAgent(spec).has_value();
+}
+} // namespace
+
+void Simulation::processOdDemand() {
+    for (auto& od : odDemands_) {
+        if (!od.active) continue;
+        if (time_ < od.nextDepartureTime - 1e-12) continue;
+        auto& cell = od.cell;
+        auto route = findRoute(network_, cell.originLane, cell.destinationLane, cell.characteristics.cls);
+        double w = std::max(1e-6, cell.rateWeight);
+        double mean = std::max(0.01, cell.meanHeadwaySec) / w;
+        if (route.empty()) {
+            od.failedRoutes++;
+            stats_.odFailedRoutes++;
+            od.nextDepartureTime = time_ + od.rng.exponential(mean);
+            continue;
+        }
+        VehicleCharacteristics chars = cell.characteristics;
+        if (cell.maxSpeedStdKmh > 0) {
+            double baseKmh = chars.maxSpeed.kmh();
+            chars.maxSpeed = Speed::kmh(od.rng.truncatedNormal(baseKmh, cell.maxSpeedStdKmh, 1.0, 2.0 * baseKmh));
+        }
+        if (trySpawnAtEntry(*this, chars, cell.originLane, cell.spawnSpeedKmh, route, cell.destinationLane)) {
+            od.spawned++;
+            stats_.odSpawned++;
+            od.nextDepartureTime = time_ + od.rng.exponential(mean);
+        } else {
+            od.blockedAttempts++;
+            od.nextDepartureTime = time_ + config_.dt;
+        }
+    }
+}
+
+void Simulation::processPtSchedules() {
+    for (auto& pt : ptSchedules_) {
+        if (!pt.active) continue;
+        if (time_ < pt.nextDepartureTime - 1e-12) continue;
+        if (trySpawnAtEntry(*this, pt.characteristics, pt.lane, pt.spawnSpeedKmh, pt.route, pt.destinationLane)) {
+            pt.departures++;
+            stats_.scheduledDepartures++;
+            double hw = std::max(0.01, pt.headwaySec);
+            pt.nextDepartureTime += hw;
+            while (pt.nextDepartureTime <= time_ + 1e-12) pt.nextDepartureTime += hw; // skip slots lost to delay
+        } else {
+            pt.missedAttempts++;
+            stats_.scheduledMissedAttempts++;
+            // Retry next step: departure delayed, never dropped (timetable slot kept).
+        }
+    }
+}
+
 int Simulation::addTrafficLight(TrafficLight light) {
     lights_.push_back(std::move(light));
     return static_cast<int>(lights_.size() - 1);
@@ -279,6 +425,8 @@ void Simulation::step() {
     const double dt = config_.dt;
     const int64_t stepIndex = stepCounter_;
     processGenerators();
+    processOdDemand();
+    processPtSchedules();
 
     const std::size_t nAgents = agents_.size();
     const std::size_t nLanes = network_.lanes().size();
@@ -293,7 +441,8 @@ void Simulation::step() {
         const Agent& a = agents_[i];
         snap[i] = Snapshot{a.id, a.lane, a.s, a.speed, a.characteristics.length, a.cls(),
                            a.changingLane, a.laneChangeTarget, a.laneChangeOrigin,
-                           a.laneChangeDirection, a.laneChangeDesire, a.laneChangeProgress, a.desireLeft, a.desireRight};
+                           a.laneChangeDirection, a.laneChangeDesire, a.laneChangeProgress, a.desireLeft, a.desireRight,
+                           a.urgencyLeft, a.urgencyRight};
         if (a.lane >= 0 && static_cast<std::size_t>(a.lane) < nLanes) occ[a.lane].push_back(static_cast<int>(i));
     }
     for (auto& list : occ) {
@@ -334,29 +483,47 @@ void Simulation::step() {
         return toLane->centreline.projectS(p);
     };
 
-    // Leader chain: leaders along navigation path starting at (startLane, entryFrontS).
+    // Conflict lane pairs (for branch-leader gating below): lanes that cross
+    // or merge with each other must not be treated as fork branches.
+    std::set<std::pair<int, int>> conflictLanePairs;
+    for (const auto& c : network_.conflicts()) {
+        int a = std::min(c.laneA, c.laneB), b = std::max(c.laneA, c.laneB);
+        if (a != b) conflictLanePairs.insert({a, b});
+    }
+
+    // Leader search: leaders along the navigation path starting at
+    // (startLane, entryFrontS), branch-aware at forks (M2/G1). BFS over the
+    // successor graph; at a lane with multiple successors the search follows
+    // the route/straightest successor only, UNLESS the lane is not on the
+    // ego route and the successor lanes do not conflict with each other
+    // (a genuine fork/diverge, not a junction) — then leaders on every
+    // branch are considered, closest first. Junction connectors always
+    // conflict pairwise, so signalised-junction perception is unchanged.
     // entryFrontS is ego front in start-lane coordinates.
     auto leaderChain = [&](int egoIdx, LaneId startLane, double entryFrontS, double maxDist, int collect,
                            bool routeAware, std::vector<LeaderObs>& out) {
         out.clear();
         if (startLane < 0 || collect <= 0) return;
         const Agent& egoAgent = agents_[egoIdx];
+        struct QItem { LaneId lane; double travelledToLaneStart; double entry; };
+        QItem queue[256];
+        int qHead = 0, qTail = 0;
+        queue[qTail++] = QItem{startLane, -entryFrontS, entryFrontS};
         LaneId visited[128];
         int visitedCount = 0;
-        LaneId cur = startLane;
-        double entry = entryFrontS;
-        double travelledToLaneStart = -entryFrontS; // relative to ego front
-        for (int guard = 0; guard < 256; ++guard) {
+        while (qHead < qTail) {
+            QItem item = queue[qHead++];
+            LaneId cur = item.lane;
             bool seen = false;
             for (int vi = 0; vi < visitedCount; ++vi) if (visited[vi] == cur) seen = true;
-            if (seen || visitedCount >= 128) break;
+            if (seen || visitedCount >= 128) continue;
             visited[visitedCount++] = cur;
             auto* lane = network_.lane(cur);
-            if (!lane) break;
+            if (!lane) continue;
+            double entry = item.entry;
+            double travelledToLaneStart = item.travelledToLaneStart;
             if (cur >= 0 && static_cast<std::size_t>(cur) < occ.size()) {
                 const auto& occList = occ[cur];
-                // Binary search: occList is sorted by front position; skip agents
-                // entirely behind the entry point (first lane only has entry > 0).
                 std::size_t startIdx = 0;
                 if (entry > 0.0) {
                     std::size_t lo = 0, hi = occList.size();
@@ -366,46 +533,79 @@ void Simulation::step() {
                     }
                     startIdx = lo;
                 }
-                for (std::size_t oi = startIdx; oi < occList.size(); ++oi) {
+                int takenHere = 0;
+                for (std::size_t oi = startIdx; oi < occList.size() && takenHere < collect; ++oi) {
                     int idx = occList[oi];
                     if (idx == egoIdx) continue;
                     const Snapshot& o = snap[idx];
                     double rear = o.s - o.length.si();
-                    if (!(o.s > entry - 1e-9)) continue; // entirely behind entry point
-                    double gap = travelledToLaneStart + rear; // travelledToLaneStart already accounts for entry offset on first lane
-                    // skip duplicates (same agent booked on two lanes cannot happen; loop guard handles)
+                    if (!(o.s > entry - 1e-9)) continue;
+                    double gap = travelledToLaneStart + rear;
                     bool dup = false;
                     for (auto& e : out) if (e.id == o.id) { dup = true; break; }
                     if (dup) continue;
                     out.push_back(LeaderObs{gap, o.speed, o.length, o.id});
-                    if (static_cast<int>(out.size()) >= collect) return;
+                    takenHere++;
+                }
+                if (static_cast<int>(out.size()) >= 64) break;
+            }
+            double travelledToNext = travelledToLaneStart + lane->length;
+            if (travelledToNext > maxDist) continue;
+            // Successor selection.
+            LaneId succ[16];
+            int nSucc = 0;
+            // Route-bound lanes follow the single route successor. A routeless
+            // ego (or a lane not on its route) may explore fork branches.
+            bool onRoute = routeAware && !egoAgent.route.empty() &&
+                           (cur == egoAgent.lane || routePositionOf(egoAgent, cur) >= 0);
+            if (onRoute) {
+                LaneId next = navigationSuccessor(egoAgent, cur);
+                if (next != kNoLane) succ[nSucc++] = next;
+            } else {
+                LaneId cand[16];
+                int nCand = 0;
+                for (auto s : lane->successors) {
+                    auto* sl = network_.lane(s);
+                    if (sl && sl->allows(egoAgent.cls()) && nCand < 16) cand[nCand++] = s;
+                }
+                bool branch = false;
+                if (nCand > 1) {
+                    branch = true;
+                    for (int x = 0; x < nCand && branch; ++x)
+                        for (int y = x + 1; y < nCand && branch; ++y) {
+                            int a = std::min(cand[x], cand[y]), b = std::max(cand[x], cand[y]);
+                            if (conflictLanePairs.count({a, b})) branch = false; // junction, not a fork
+                        }
+                    // Never branch at the ego's own booked lane for main
+                    // following: the ego commits to its route/straightest
+                    // successor there (a stopped vehicle on a diverging
+                    // branch must not halt the ego forever). Branch leaders
+                    // are considered downstream and for target-lane perception.
+                    if (branch && routeAware && cur == egoAgent.lane) branch = false;
+                }
+                if (branch) {
+                    for (int x = 0; x < nCand; ++x) succ[nSucc++] = cand[x];
+                } else {
+                    LaneId next = straightestSuccessor(cur, egoAgent.cls());
+                    if (next != kNoLane) succ[nSucc++] = next;
                 }
             }
-            // Distance from ego front to next lane's start: this lane's start is
-            // travelledToLaneStart behind/ahead, and its end is one lane length further.
-            double travelledToNext = travelledToLaneStart + lane->length;
-            if (travelledToNext > maxDist && !out.empty()) break;
-            if (travelledToNext > maxDist && out.empty()) {
-                // still may step to next lane if entry is near end... travelledToNext is distance to next lane start
-                if (travelledToNext > maxDist) break;
-            }
-            LaneId next = kNoLane;
-            if (routeAware && cur == egoAgent.lane) next = navigationSuccessor(egoAgent, cur);
-            else next = straightestSuccessor(cur, egoAgent.cls());
-            if (next == kNoLane) break;
-            travelledToLaneStart = travelledToNext;
-            entry = 0.0;
-            cur = next;
+            for (int si = 0; si < nSucc && qTail < 256; ++si)
+                queue[qTail++] = QItem{succ[si], travelledToNext, 0.0};
         }
+        std::sort(out.begin(), out.end(),
+                  [](const LeaderObs& a, const LeaderObs& b) { return a.distance < b.distance; });
+        if (static_cast<int>(out.size()) > collect) out.resize(static_cast<std::size_t>(collect));
     };
 
     struct FollowerInfo { int idx; double gap; Speed speed; };
     auto followerInLane = [&](int egoIdx, LaneId laneId, double mappedEgoFront) -> std::optional<FollowerInfo> {
         if (laneId < 0 || static_cast<std::size_t>(laneId) >= occ.size()) return std::nullopt;
         const Snapshot& ego = snap[egoIdx];
-        // ego length scaled into this lane's coordinates
-        double scale = laneLen(ego.lane) > 0 ? laneLen(laneId) / laneLen(ego.lane) : 1.0;
-        double egoRear = mappedEgoFront - ego.length.si() * scale;
+        // Ego rear mapped into this lane by true projection (M2: no arc-length
+        // scaling distortion between lanes of different lengths).
+        double egoRear = mappedS(ego.lane, ego.s - ego.length.si(), laneId);
+        (void)mappedEgoFront;
         // Binary search for the nearest agent with front behind egoRear (list sorted by front).
         const auto& list = occ[laneId];
         std::size_t lo = 0, hi = list.size();
@@ -424,8 +624,7 @@ void Simulation::step() {
     auto alongsideInLane = [&](int egoIdx, LaneId laneId, double mappedEgoFront) {
         if (laneId < 0 || static_cast<std::size_t>(laneId) >= occ.size()) return false;
         const Snapshot& ego = snap[egoIdx];
-        double scale = laneLen(ego.lane) > 0 ? laneLen(laneId) / laneLen(ego.lane) : 1.0;
-        double egoRear = mappedEgoFront - ego.length.si() * scale;
+        double egoRear = mappedS(ego.lane, ego.s - ego.length.si(), laneId);
         // Binary search to the first agent with front past egoRear, then scan the
         // short overlapping range (fronts increase, so rear < mappedFront ends it).
         const auto& list = occ[laneId];
@@ -550,6 +749,11 @@ void Simulation::step() {
             }
         }
 
+        // Infrastructure deceleration (lights/conflicts) on the current lane,
+        // reused by the F14 lane-change rejection below (OTS LmrsUtil checks
+        // approachConflicts/approachLights decel against -bCrit).
+        double infraDecel = std::numeric_limits<double>::infinity();
+
         // --- traffic lights ---
         if (me.lane >= 0 && static_cast<std::size_t>(me.lane) < laneLights.size()) {
             for (int li : laneLights[me.lane]) {
@@ -575,6 +779,7 @@ void Simulation::step() {
                     if (!turnOnRed) {
                         Acceleration aStop = stopAcceleration(params, me.speed, limits, vehMax,
                                                               std::max(0.0, dist), agent.relaxation, config_.following);
+                        infraDecel = std::min(infraDecel, aStop.si());
                         if (aStop.si() < a.si()) a = aStop;
                     }
                 } else if (color == TrafficLightColor::Yellow) {
@@ -833,6 +1038,7 @@ void Simulation::step() {
                 if (mustStop) {
                     Acceleration aStop = stopAcceleration(params, me.speed, limits, vehMax,
                                                           std::max(0.05, distEff), agent.relaxation, config_.following);
+                    infraDecel = std::min(infraDecel, aStop.si());
                     if (aStop.si() < a.si()) a = aStop;
                 }
             }
@@ -866,7 +1072,12 @@ void Simulation::step() {
         }
 
         // --- courtesy for lane changers into my lane ---
-        {
+        // OTS Cooperation.PASSIVE_MOVING (default): no courtesy below creep
+        // speed 9 km/h. Braking is floored at -u_eff*bUrg (OTS PASSIVE floor);
+        // RDTE deviation: u_eff = max(mandatory urgency, directional desire)
+        // so voluntary changers (OTS urgency=0, floor would disable courtesy
+        // entirely) still receive bounded cooperation at game fidelity.
+        if (me.speed.si() >= 2.5) {
             for (LateralDirection dir : {LateralDirection::Left, LateralDirection::Right}) {
                 auto& neigh = network_.neighbours(me.lane, dir);
                 if (neigh.empty()) continue;
@@ -878,7 +1089,6 @@ void Simulation::step() {
                     const Snapshot& ch = snap[idx];
                     if (!ch.changingLane || ch.laneChangeTarget != me.lane) continue;
                     if (ch.laneChangeDesire < params.dCoop) continue;
-                    double mappedFront = mappedS(adj, ch.s, me.lane);
                     double changerRear = mappedS(adj, ch.s - ch.length.si(), me.lane);
                     double gap = changerRear - me.s;
                     if (gap > -ch.length.si() && gap < perceptionCap) {
@@ -886,6 +1096,11 @@ void Simulation::step() {
                             params, me.speed, limits, vehMax, std::max(0.05, gap), ch.speed, ch.laneChangeDesire,
                             config_.following,
                             config_.following.relaxation == RelaxationKind::Dynamic ? agent.relaxation.kappa : params.kappa);
+                        double chUrgency = ch.laneChangeDirection == LateralDirection::Left ? ch.urgencyLeft : ch.urgencyRight;
+                        double chDesire = ch.laneChangeDirection == LateralDirection::Left ? ch.desireLeft : ch.desireRight;
+                        double uEff = clamp01(std::max(chUrgency, chDesire));
+                        double floorA = urgencyDecelFloor(uEff, params);
+                        if (aCourtesy.si() < floorA) aCourtesy = Acceleration{floorA};
                         if (aCourtesy.si() < a.si()) a = aCourtesy;
                     }
                 }
@@ -894,6 +1109,7 @@ void Simulation::step() {
 
         // --- lane-change desires ---
         double desireByDir[2] = {0.0, 0.0}; // [Left, Right]
+        double urgencyByDir[2] = {0.0, 0.0};
         LaneId targetByDir[2] = {kNoLane, kNoLane};
         if (config_.laneChangingEnabled && agent.characteristics.mayChangeLane && me.cls != GtuClass::Pedestrian &&
             me.lane >= 0) {
@@ -963,13 +1179,20 @@ void Simulation::step() {
                     if (!overtaking && slowLaneOk && me.speed.si() > 1.0) returnDesire = 0.7;
                 }
 
-                double desire = std::max(routeDesire, std::max(speedDesire, returnDesire));
-                if (lowFidelity) desire = routeDesire;
+                // Desire/Urgency aggregation (OTS LmrsUtil): mandatory = route
+                // (max), voluntary = speed + return (sum), combined as
+                // mandatory + lambdaV * thetaV * voluntary. Urgency = mandatory.
+                double voluntary = lowFidelity ? 0.0 : (speedDesire + returnDesire);
+                DesireUrgency agg = aggregateDesires(routeDesire, routeDesire, voluntary, voluntary, params);
+                double desire = (di == 0 ? agg.desireLeft : agg.desireRight);
                 desireByDir[di] = clamp01(desire);
+                urgencyByDir[di] = clamp01(di == 0 ? agg.urgencyLeft : agg.urgencyRight);
             }
         }
         agent.desireLeft = desireByDir[0];
         agent.desireRight = desireByDir[1];
+        agent.urgencyLeft = urgencyByDir[0];
+        agent.urgencyRight = urgencyByDir[1];
 
         // Second-lane-changer gap check (OTS GapAcceptance RELAXED/INFORMED):
         // leaders in the lane beyond the target that are changing into the
@@ -1020,7 +1243,12 @@ void Simulation::step() {
             agent.laneChangeDesire = 1.0;
             if (me.laneChangeProgress < 0.5 && me.laneChangeTarget != kNoLane) {
                 double mappedFront = mappedS(me.lane, me.s, me.laneChangeTarget);
-                if (alongsideInLane(static_cast<int>(i), me.laneChangeTarget, mappedFront)) {
+                // Desire-drop cancellation (OTS replan to NONE when the
+                // directional desire falls below dFree before the edge).
+                int chDi = me.laneChangeDirection == LateralDirection::Left ? 0 : 1;
+                if (desireByDir[chDi] < params.dFree && urgencyByDir[chDi] < params.dFree) {
+                    dec.cancelLaneChange = true;
+                } else if (alongsideInLane(static_cast<int>(i), me.laneChangeTarget, mappedFront)) {
                     dec.cancelLaneChange = true;
                 } else if (config_.following.gapAcceptance == GapAcceptanceKind::Relaxed &&
                            config_.following.relaxation == RelaxationKind::Dynamic) {
@@ -1084,6 +1312,41 @@ void Simulation::step() {
                                 config_.following.relaxation == RelaxationKind::Dynamic ? fol.relaxation.kappa : fol.characteristics.params.kappa);
                             if (aFollow.si() < threshold) accept = false;
                         }
+                    }
+                }
+                // F14 infrastructure rejections (OTS LmrsUtil.acceptLaneChange):
+                // braking harder than bCrit for a light/conflict on the current
+                // lane, or being unable to stop for a light on the target lane,
+                // or a vehicle occupying a merge conflict <10 m ahead on target.
+                if (accept && infraDecel < -params.bCrit.si()) accept = false;
+                if (accept && static_cast<std::size_t>(target) < laneLights.size()) {
+                    for (int li : laneLights[target]) {
+                        const TrafficLight& light = lights_[li];
+                        double distL = light.s - mappedFront;
+                        if (distL < -0.01 || distL > perceptionCap) continue;
+                        TrafficLightColor col = light.colorAt(time_);
+                        if (col != TrafficLightColor::Red) continue;
+                        double denom = std::max(0.1, distL - params.s0.si());
+                        double required = 0.5 * me.speed.si() * me.speed.si() / denom;
+                        if (required > params.bCrit.si()) { accept = false; break; }
+                    }
+                }
+                if (accept && static_cast<std::size_t>(target) < laneConflicts.size()) {
+                    for (int ci : laneConflicts[target]) {
+                        const Conflict& c = network_.conflicts()[ci];
+                        if (c.type != ConflictType::Merge) continue;
+                        bool sideA = c.laneA == target;
+                        double myS = sideA ? c.sA : c.sB;
+                        double otherS = sideA ? c.sB : c.sA;
+                        LaneId otherLane = sideA ? c.laneB : c.laneA;
+                        double distM = myS - mappedFront;
+                        if (distM < 0.0 || distM > 10.0) continue;
+                        if (otherLane < 0 || static_cast<std::size_t>(otherLane) >= occ.size()) continue;
+                        for (int oi : occ[otherLane]) {
+                            const Snapshot& o = snap[oi];
+                            if (o.s > otherS && o.s - o.length.si() < otherS) { accept = false; break; }
+                        }
+                        if (!accept) break;
                     }
                 }
                 if (accept) accept = secondLaneGapAccept(target, dir, mappedFront, bestDesire);
@@ -1186,13 +1449,18 @@ void Simulation::step() {
             if (rearNow < det.s + det.zoneLength && curS > det.s) det.occupancyTime += dt;
         }
 
-        // lane-change progress + booking switch at edge (progress >= 0.5)
+        // Lane-change progress + booking switch. Policy (OTS LaneBookkeeping
+        // START_AND_EDGE low-speed variant): switch booking at the edge
+        // (progress >= 0.5), but below 5 km/h switch immediately (START) —
+        // at crawling speeds waiting for the edge deadlocks dense traffic
+        // because neither lane's followers fully own the vehicle. The
+        // longitudinal position transfers by true projection, not scaling.
         if (agent.changingLane) {
             double dur = agent.characteristics.params.lcDur.si();
             agent.laneChangeProgress += (dur > 0 ? dt / dur : 1.0);
-            if (agent.laneChangeProgress >= 0.5 && agent.laneChangeTarget != kNoLane && curLane != agent.laneChangeTarget) {
-                double ratio = laneLen(curLane) > 0 ? laneLen(agent.laneChangeTarget) / laneLen(curLane) : 1.0;
-                curS = curS * ratio;
+            double edgeAt = (v < 5.0 / 3.6) ? 0.0 : 0.5;
+            if (agent.laneChangeProgress >= edgeAt && agent.laneChangeTarget != kNoLane && curLane != agent.laneChangeTarget) {
+                curS = mappedS(curLane, curS, agent.laneChangeTarget);
                 curLane = agent.laneChangeTarget;
             }
             if (agent.laneChangeProgress >= 1.0) {
