@@ -105,22 +105,16 @@ jobs:
 
           C++ is the primary implementation language. Prefer modern, portable C++ and a build system suitable for Linux, Windows and Android/ARM64. Keep the core independently buildable and testable. Design a narrow stable C ABI or similarly robust boundary where it materially helps future bindings, but do not prematurely build a large binding layer before the core contracts work.
 
-          ## Ticket-first execution policy
+          ## Continuous sprint ticket
 
-          Before doing any implementation work, inspect the `tickets/` directory and the root `ROADMAP.md` (if present). Tickets are explicit engineering instructions and take precedence over the general continuous-development mission below.
+          Before implementation, read and execute the current continuous sprint ticket in full:
+          `tickets/002-continuous-ots-implementation-sprint.md`
 
-          The current highest-priority ticket is:
-          `tickets/001-ots-coverage-audit-and-roadmap.md`
+          This ticket supersedes the one-time audit ticket as the active engineering instruction. Ticket 001 is complete and remains historical audit provenance; do not rerun or append to it. Read the audit and roadmap as the authoritative progress baseline, then implement continuously across unfinished work.
 
-          Execute that ticket completely before implementing any additional engine functionality. Read its entire contents and follow its scope, deliverables, restrictions and acceptance criteria exactly. In particular, this ticket is documentation/audit only: do not add, port, refactor, optimise or otherwise change runtime code, public APIs, dependencies or build behaviour while executing it.
+          The roadmap is a progress map and dependency reference only. Its milestone headings are not phases, execution gates, sprint boundaries or stop conditions. Do not stop when one milestone is complete, do not create a phase sequence or follow-up ticket queue, and do not wait for another ticket. When a dependency blocks one item, continue with other valuable unblocked work.
 
-          Do not treat this ticket as a prompt to merely write a superficial plan. Perform the source-level OTS inventory, inspect the current C++ implementation and tests, build the coverage matrix, verify semantic differences and produce the dependency-ordered roadmap required by the ticket. The roadmap must preserve a durable account of progress if execution ends unexpectedly.
-
-          Once the ticket is genuinely complete and its quality bar is met, continue autonomous engine development using the new `ROADMAP.md` as the authoritative work order. Choose the highest-priority incomplete implementation milestone and continue until the execution environment or model allowance ends. Do not repeat the audit or overwrite its evidence with generic claims.
-
-          If the ticket is not complete when the session ends, stop implementation work and leave the best internally consistent audit/roadmap state possible, clearly marking incomplete sections. Do not mark the ticket complete or move on to runtime implementation.
-
-          Do not wait for user input. Do not web-search or browse external sites; use the local OTS checkout and repository evidence only.
+          Follow the sprint ticket's validation, documentation, roadmap-maintenance and repository publication constraints. Do not web-search or browse external sites; use the local OTS checkout and repository evidence only.
 
           ## Engineering requirements
 
