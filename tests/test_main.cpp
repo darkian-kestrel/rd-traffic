@@ -1135,6 +1135,483 @@ static void testCApi() {
     CHECK(true, "C API destroy null safe");
 }
 
+// M1 semantic pins (ROADMAP M1): desired-speed both-limits case, v0=0 free
+// term, synchronization claimed-kappa, IDM+multi exact values,
+// approachTargetSpeed quantitative value, relaxation init/decay dynamics,
+// angle boundary (-pi,pi], BusStop conflict fallback, lane-change
+// continuation leniency, and headway-relaxation DLC initialisation.
+static void testM1Semantics() {
+    section("M1: pinned semantics (desired speed, kappa, multi, relaxation)");
+    DriverParams p{};
+    CarFollowingConfig cfg{};
+    Speed maxV = Speed::kmh(180);
+    RelaxationState rel{};
+    rel.T = p.T;
+    // Both-limits case (D1): min of lane and GTU-type limits (documented OTS-defect fix).
+    {
+        SpeedLimits both{};
+        both.lane = {Speed::kmh(100), false, true};
+        both.gtuType = {Speed::kmh(60), false, true};
+        CHECK_APPROX(desiredSpeedFromLimits(p, both, maxV).si(), Speed::kmh(60).si(), 1e-9,
+                     "both limits present -> min(lane, gtuType)");
+        both.lane = {Speed::kmh(50), false, true};
+        CHECK_APPROX(desiredSpeedFromLimits(p, both, maxV).si(), Speed::kmh(50).si(), 1e-9,
+                     "both limits present -> lane can be the min");
+        // GTU-only case with soft factor > 1 (factor capped only when enforced).
+        DriverParams p3 = p; p3.fSpeedGtu = 1.1;
+        SpeedLimits gtuOnly{};
+        gtuOnly.gtuType = {Speed::kmh(90), false, true};
+        CHECK_APPROX(desiredSpeedFromLimits(p3, gtuOnly, maxV).si(), Speed::kmh(99).si(), 1e-6,
+                     "GTU-only soft limit honours fSpeedGtu");
+        gtuOnly.gtuType.enforced = true;
+        CHECK_APPROX(desiredSpeedFromLimits(p3, gtuOnly, maxV).si(), Speed::kmh(90).si(), 1e-9,
+                     "GTU-only enforced limit caps factor at 1.0");
+    }
+    // v0 = 0 free term: RDTE deliberate deviation (stopped stays 0; moving decelerates at b0).
+    CHECK_APPROX(idmFreeTerm(p, Speed{0}, Speed{0}).si(), 0.0, 1e-12, "v0=0 stopped free term is 0 (RDTE pin)");
+    CHECK_APPROX(idmFreeTerm(p, Speed{5}, Speed{0}).si(), -p.b0.si(), 1e-12, "v0=0 moving free term is -b0");
+    // Synchronization acceleration keeps the claimed kappa (OTS setRelaxation
+    // overrides T only). Ego 20 m/s behind leader 10 m/s at 50 m, relaxation 0.
+    {
+        SpeedLimits none{};
+        double denom = 2.0 * std::sqrt(p.a.si() * p.b.si());
+        double sdes = p.s0.si() + 20.0 * p.Tmax.si(); // relaxation 0 -> T=Tmax
+        auto expected = [&](double kappa) {
+            double dv = 10.0;
+            double term = ((1.0 - kappa) * 20.0 + kappa * dv) * dv / denom;
+            double sStar = std::max(p.s0.si(), sdes + term);
+            double r = sStar / 50.0;
+            double aInt = p.a.si() * (1.0 - r * r);
+            double aFree = p.a.si() * (1.0 - std::pow(20.0 / Speed::kmh(130).si(), p.delta));
+            return std::min(aFree, aInt);
+        };
+        auto aK0 = synchronizationAcceleration(p, Speed{20}, none, maxV, 50.0, Speed{10}, 0.0, cfg, 0.0);
+        auto aK1 = synchronizationAcceleration(p, Speed{20}, none, maxV, 50.0, Speed{10}, 0.0, cfg, 1.0);
+        CHECK_APPROX(aK0.si(), expected(0.0), 1e-9, "sync accel at claimed kappa=0");
+        CHECK_APPROX(aK1.si(), expected(1.0), 1e-9, "sync accel at claimed kappa=1 (not forced 0)");
+        CHECK(std::fabs(aK1.si() - aK0.si()) > 0.5, "claimed kappa materially changes sync accel");
+    }
+    // IDM+multi exact values.
+    {
+        CarFollowingConfig cfgM{};
+        cfgM.kind = CarFollowingKind::IdmPlusMulti; cfgM.nLeaders = 2;
+        SpeedLimits none{};
+        // Case A: second leader at equilibrium for its i-scaled headway must
+        // dominate with interaction exactly 0 (fails if i-scaling is missing).
+        LeaderObs l1{100.0, Speed{15}, Length{4.0}, 1};
+        LeaderObs l2{46.0, Speed{15}, Length{4.0}, 2}; // eff. dist 42 == 2*(3+15*1.2)
+        LeaderObs pairA[2] = {l1, l2};
+        auto aA = followingAcceleration(p, Speed{15}, none, maxV, std::span<const LeaderObs>{pairA, 2}, rel, cfgM);
+        CHECK_APPROX(aA.si(), 0.0, 1e-12, "IDM+multi i-scaled second-leader equilibrium is exact 0");
+        // Case B: stopped second leader brakes hard; exact min over leaders.
+        LeaderObs m1{40.0, Speed{15}, Length{4.0}, 1};
+        LeaderObs m2{46.0, Speed{0}, Length{4.0}, 2};
+        LeaderObs pairB[2] = {m1, m2};
+        auto aB = followingAcceleration(p, Speed{15}, none, maxV, std::span<const LeaderObs>{pairB, 2}, rel, cfgM);
+        double denom = 2.0 * std::sqrt(p.a.si() * p.b.si());
+        double sStarB = 2.0 * (p.s0.si() + 15.0 * p.T.si()) + 15.0 * 15.0 / denom;
+        double rB = sStarB / (46.0 - 4.0);
+        double expectedB = p.a.si() * (1.0 - rB * rB);
+        CHECK_APPROX(aB.si(), expectedB, 1e-9, "IDM+multi exact braking value with cumulative lengths");
+    }
+    // approachTargetSpeed quantitative value.
+    {
+        SpeedLimits none{};
+        auto aApp = approachTargetSpeed(p, Speed{20}, none, maxV, 80.0, Speed{5}, rel, cfg);
+        double vVirt = 25.0 / 20.0;
+        double distVirt = 80.0 + (p.s0.si() + vVirt * p.T.si());
+        double sdes = p.s0.si() + 20.0 * p.T.si();
+        double dv = 20.0 - vVirt;
+        double sStar = std::max(p.s0.si(), sdes + 20.0 * dv / (2.0 * std::sqrt(p.a.si() * p.b.si())));
+        double r = sStar / distVirt;
+        double expected = std::min(p.a.si() * (1.0 - std::pow(20.0 / Speed::kmh(130).si(), p.delta)),
+                                   p.a.si() * (1.0 - r * r));
+        CHECK_APPROX(aApp.si(), expected, 1e-9, "approachTargetSpeed quantitative value");
+    }
+    // Relaxation init/decay dynamics (closed-form).
+    {
+        RelaxationState cur{};
+        auto init = initDynamicRelaxation(cur, p, Speed{20}, 30.0, Speed{10});
+        double kReq = requiredRelaxationLevel(p, Speed{20}, 30.0, Speed{10}, p.b);
+        double k0 = std::clamp(kReq, 0.0, 1.0);
+        CHECK_APPROX(init.kappa, k0, 1e-12, "Dynamic init kappa = clamped required level");
+        CHECK_APPROX(init.T.si(), (1.0 - k0) * p.Tmax.si(), 1e-12, "Dynamic init T from kappa");
+        // Re-init on leader change keeps max(kCur, kReq).
+        RelaxationState hi{}; hi.kappa = 0.8;
+        auto reinit = initDynamicRelaxation(hi, p, Speed{10}, 500.0, Speed{10});
+        CHECK_APPROX(reinit.kappa, 0.8, 1e-12, "Dynamic re-init keeps larger current kappa");
+        // Decay over n steps: kappa *= (1-dt/tau)^n; T -> Tmax geometrically.
+        RelaxationState decay = init;
+        double ratio = 0.5 / p.tau.si();
+        for (int i = 0; i < 40; ++i) relaxStep(decay, p, RelaxationKind::Dynamic, 0.5);
+        double decayF = std::pow(1.0 - ratio, 40.0);
+        CHECK_APPROX(decay.kappa, k0 * decayF, 1e-9, "Dynamic kappa decay closed form");
+        CHECK_APPROX(decay.T.si(), p.Tmax.si() - (p.Tmax.si() - init.T.si()) * decayF, 1e-9,
+                     "Dynamic T relaxation closed form");
+        // Headway init from desire (NEW_LEADER / EGO_LANE_CHANGE triggers).
+        auto lmrs = initHeadwayRelaxation(cur, p, RelaxationKind::Lmrs, 1.0);
+        CHECK_APPROX(lmrs.T.si(), p.Tmin.si(), 1e-12, "Lmrs init at desire 1 -> Tmin");
+        auto stat = initHeadwayRelaxation(cur, p, RelaxationKind::Static, 0.5);
+        CHECK_APPROX(stat.T.si(), 0.5 * p.Tmax.si(), 1e-12, "Static init at desire 0.5 -> Tmax/2");
+    }
+    // Angle boundary (-pi, pi]: exactly -pi normalises to +pi (documented RDTE pin).
+    {
+        const double pi = 3.14159265358979323846;
+        CHECK_APPROX(normalizedAngle(-pi).si(), pi, 1e-12, "-pi normalises to +pi ((-pi,pi])");
+        ConflictPriority oA, oB;
+        defaultConflictPriorities(Handedness::Right, LinkPriority::None, LinkPriority::None, 0.0, -pi, oA, oB);
+        CHECK(oA == ConflictPriority::Yield && oB == ConflictPriority::Priority,
+              "-pi diff treated as +pi diff in RHT priority-to-right");
+        // BusStop fallback: RDTE does not throw where OTS does; equal BusStop
+        // priorities take the equal-priority branch (priority-to-side).
+        defaultConflictPriorities(Handedness::Right, LinkPriority::BusStop, LinkPriority::BusStop, 0.0, 1.0, oA, oB);
+        CHECK(oA == ConflictPriority::Yield && oB == ConflictPriority::Priority,
+              "BusStop-BusStop uses equal-priority branch (RDTE pin, OTS throws)");
+        defaultConflictPriorities(Handedness::Left, LinkPriority::BusStop, LinkPriority::None, 0.0, 1.0, oA, oB);
+        CHECK(oA == ConflictPriority::Yield && oB == ConflictPriority::Yield, "BusStop-None fallback Yield/Yield");
+    }
+    // Integration: lane-change continuation leniency (consideredDesire = 1.0).
+    {
+        section("M1 integration: lane-change continuation");
+        Network net("cont", Handedness::Right);
+        auto road = buildTwoWayRoad(net, "hwy", {0, 0}, {4000, 0}, 2, 3.5, Speed::kmh(100));
+        LaneId slowLane = kNoLane;
+        for (auto id : road.aToB) if (net.lanesFromSlowSide(id) == 0) slowLane = id;
+        Simulation sim(std::move(net), SimulationConfig{}, 7);
+        AgentSpec truck;
+        truck.characteristics = truckCharacteristics();
+        truck.lane = slowLane; truck.s = 600; truck.speed = Speed::kmh(60);
+        truck.desiredSpeedOverride = Speed::kmh(60);
+        auto truckId = sim.addAgent(truck);
+        AgentSpec car;
+        car.characteristics = carCharacteristics();
+        car.lane = slowLane; car.s = 500; car.speed = Speed::kmh(60);
+        auto carId = sim.addAgent(car);
+        CHECK(truckId && carId, "continuation scenario spawns");
+        bool sawConsidered = false;
+        for (int step = 0; step < 400 && !sawConsidered; ++step) {
+            sim.step();
+            auto* c = sim.findAgent(*carId);
+            if (c && c->changingLane && c->laneChangeDesire >= 0.999) sawConsidered = true;
+        }
+        CHECK(sawConsidered, "while changing, lane-change desire is considered 1.0 (OTS continuation)");
+    }
+    // Integration: Static headway init uses the (snapshot) leader's DLC.
+    {
+        section("M1 integration: headway relaxation DLC init");
+        Network net("dlc", Handedness::Right);
+        auto road = buildTwoWayRoad(net, "hwy", {0, 0}, {4000, 0}, 2, 3.5, Speed::kmh(100));
+        LaneId slowLane = kNoLane;
+        for (auto id : road.aToB) if (net.lanesFromSlowSide(id) == 0) slowLane = id;
+        SimulationConfig scfg{};
+        scfg.following.relaxation = RelaxationKind::Static;
+        Simulation sim(std::move(net), scfg, 11);
+        AgentSpec truck;
+        truck.characteristics = truckCharacteristics();
+        truck.lane = slowLane; truck.s = 800; truck.speed = Speed::kmh(60);
+        truck.desiredSpeedOverride = Speed::kmh(60);
+        CHECK(sim.addAgent(truck).has_value(), "DLC scenario truck spawns");
+        AgentSpec leader;
+        leader.characteristics = carCharacteristics();
+        leader.characteristics.params.dFree = 0.99;
+        leader.characteristics.params.dSync = 0.995;
+        leader.characteristics.params.dCoop = 1.0;
+        leader.lane = slowLane; leader.s = 700; leader.speed = Speed::kmh(60);
+        auto leaderId = sim.addAgent(leader);
+        CHECK(leaderId.has_value(), "DLC scenario leader spawns");
+        sim.runSteps(40); // establish the leader's snapshot desires behind the truck
+        auto* lead = sim.findAgent(*leaderId);
+        CHECK(lead != nullptr, "DLC leader still present");
+        double dlc = lead ? std::max(lead->desireLeft, lead->desireRight) : 0.0;
+        CHECK(dlc > 0.4, "DLC leader has established lane-change desire");
+        AgentSpec follower;
+        follower.characteristics = carCharacteristics();
+        follower.lane = slowLane;
+        follower.s = lead->s - lead->characteristics.length.si() - 30.0;
+        follower.speed = lead->speed;
+        auto followerId = sim.addAgent(follower);
+        CHECK(followerId.has_value(), "DLC follower spawns behind leader");
+        sim.step(); // NEW_LEADER init must use the leader's snapshot DLC
+        auto* fol = sim.findAgent(*followerId);
+        CHECK(fol != nullptr, "DLC follower present");
+        if (fol) {
+            double expectedT = (1.0 - dlc) * fol->characteristics.params.Tmax.si();
+            CHECK(fol->relaxation.T.si() < fol->characteristics.params.Tmax.si() - 0.2,
+                  "Static init T below Tmax from leader DLC (not desire-0)");
+            CHECK(fol->relaxation.T.si() > expectedT - 0.35 && fol->relaxation.T.si() < expectedT + 0.35,
+                  "Static init T consistent with leader DLC interpolation");
+        }
+    }
+}
+
+// M4a/M5/M7 evidence: typed distributions (moments + determinism), new
+// presets, generator headway kinds and max-speed variation, detector
+// speed/harmonic/occupancy measurements, completed-trip KPI indicators
+// (travel time, delay, stops), replication/warm-up convention, braking-light
+// state, and the id-based C ABI query.
+static void testM4M5() {
+    section("M4: distributions");
+    {
+        Rng rng(42, 7);
+        const int n = 40000;
+        double sum = 0, sum2 = 0;
+        for (int i = 0; i < n; ++i) { double v = rng.normal(10.0, 2.0); sum += v; sum2 += v * v; }
+        double mean = sum / n;
+        double sd = std::sqrt(sum2 / n - mean * mean);
+        CHECK(std::fabs(mean - 10.0) < 0.08, "Normal(10,2) sample mean");
+        CHECK(std::fabs(sd - 2.0) < 0.08, "Normal(10,2) sample std");
+        Rng rng2(43, 7);
+        double sLog = 0;
+        for (int i = 0; i < n; ++i) sLog += rng2.logNormal(0.0, 0.5);
+        CHECK(std::fabs(sLog / n - std::exp(0.125)) < 0.03, "LogNormal mean exp(mu+sigma^2/2)");
+        Rng rng3(44, 7);
+        double sTri = 0; bool inBounds = true;
+        for (int i = 0; i < n; ++i) { double v = rng3.triangular(0.0, 10.0, 20.0); sTri += v; if (v < 0 || v > 20) inBounds = false; }
+        CHECK(inBounds, "Triangular draws stay in bounds");
+        CHECK(std::fabs(sTri / n - (0.0 + 10.0 + 20.0) / 3.0) < 0.15, "Triangular sample mean");
+        Rng rng4(45, 7);
+        int c0 = 0, c2 = 0;
+        for (int i = 0; i < 20000; ++i) { int k = rng4.discreteWeighted(std::vector<double>{0.0, 1.0, 3.0}); if (k == 0) c0++; if (k == 2) c2++; }
+        CHECK(c0 == 0, "discreteWeighted never picks zero weight");
+        CHECK(std::fabs(c2 / 20000.0 - 0.75) < 0.02, "discreteWeighted proportions");
+        Rng a1(99, 3), a2(99, 3), a3(99, 4);
+        bool same = true, diff = false;
+        for (int i = 0; i < 50; ++i) {
+            double x = a1.normal(0, 1), y = a2.normal(0, 1), z = a3.normal(0, 1);
+            if (x != y) same = false;
+            if (x != z) diff = true;
+        }
+        CHECK(same, "same (seed,stream) normal sequence identical");
+        CHECK(diff, "different streamId gives different sequence");
+        Rng rng5(46, 7);
+        bool truncOk = true;
+        for (int i = 0; i < 5000; ++i) { double v = rng5.truncatedNormal(90, 2.5, 80, 100); if (v < 80 || v > 100) truncOk = false; }
+        CHECK(truncOk, "truncatedNormal stays in [80,100] (truck max-speed analogue)");
+    }
+    section("M4: van/emergency/moped presets");
+    {
+        auto van = vanCharacteristics();
+        CHECK_APPROX(van.length.si(), 5.0, 1e-12, "OTS VAN length 5.0");
+        CHECK_APPROX(van.width.si(), 2.4, 1e-12, "OTS VAN width 2.4");
+        CHECK_APPROX(van.maxSpeed.kmh(), 180.0, 1e-9, "OTS VAN max speed 180 km/h");
+        CHECK(van.cls == GtuClass::Van, "van class");
+        auto em = emergencyCharacteristics();
+        CHECK_APPROX(em.width.si(), 2.55, 1e-12, "OTS EMERGENCY_VEHICLE width 2.55");
+        CHECK(em.cls == GtuClass::Emergency && isMotorVehicle(GtuClass::Emergency), "emergency class motorised");
+        auto mop = mopedCharacteristics();
+        CHECK_APPROX(mop.maxSpeed.kmh(), 35.0, 1e-9, "OTS MOPED inherits bicycle template speed 35 km/h");
+        CHECK_APPROX(mop.length.si(), 1.9, 1e-12, "OTS MOPED inherits bicycle length");
+        CHECK(mop.maxLanesFromSlowSide == 0 && !mop.mayChangeLane, "moped confined to slow lane like bicycle");
+        CHECK((allClassMask() & classMask(GtuClass::Van)) != 0 && (allClassMask() & classMask(GtuClass::Moped)) != 0,
+              "allClassMask covers new classes");
+        CHECK(presetCharacteristics(GtuClass::Van).cls == GtuClass::Van, "presetCharacteristics(Van)");
+        CHECK(!van.validate().has_value() && !em.validate().has_value() && !mop.validate().has_value(),
+              "new presets validate");
+    }
+    section("M4: generator headway kinds + max-speed variation");
+    {
+        auto runGen = [](HeadwayDistribution kind, double meanHw, double lo, double hi, double maxSpeedStd,
+                         uint64_t seed, int secs) {
+            Network net("gen", Handedness::Right);
+            LaneId lane = straightLane(net, "g", 6000, Speed::kmh(120));
+            Simulation sim(std::move(net), SimulationConfig{}, seed);
+            Generator gen;
+            gen.lane = lane;
+            gen.characteristics = carCharacteristics();
+            gen.meanHeadwaySec = meanHw;
+            gen.headwayKind = kind;
+            gen.headwayMinSec = lo;
+            gen.headwayMaxSec = hi;
+            gen.maxSpeedStdKmh = maxSpeedStd;
+            gen.spawnSpeedKmh = 36;
+            sim.addGenerator(gen);
+            std::vector<double> speeds;
+            for (int step = 0; step < secs * 2; ++step) {
+                sim.step();
+                for (auto& a : sim.agents())
+                    if (a.s < 60.0) speeds.push_back(a.characteristics.maxSpeed.kmh());
+            }
+            return std::pair<uint64_t, std::vector<double>>{sim.stats().spawned, speeds};
+        };
+        auto constant = runGen(HeadwayDistribution::Constant, 4.0, 0, 0, 0, 5, 100);
+        CHECK(constant.first >= 22 && constant.first <= 26, "constant 4s headway spawn count in 100 s");
+        auto uniform = runGen(HeadwayDistribution::Uniform, 5.0, 4.0, 6.0, 0, 6, 200);
+        CHECK(uniform.first >= 34 && uniform.first <= 46, "uniform [4,6]s headway spawn count in 200 s");
+        auto varied = runGen(HeadwayDistribution::Exponential, 3.0, 0, 0, 10.0, 7, 60);
+        CHECK(varied.first >= 8, "variation generator spawns agents");
+        bool anyDifferent = false;
+        for (double v : varied.second) if (std::fabs(v - 180.0) > 0.5) anyDifferent = true;
+        CHECK(anyDifferent, "maxSpeedStdKmh varies spawned max speeds");
+        auto varied2 = runGen(HeadwayDistribution::Exponential, 3.0, 0, 0, 10.0, 7, 60);
+        CHECK(varied2.first == varied.first && varied2.second == varied.second,
+              "generator variation deterministic for same seed");
+    }
+    section("M5: detector measurements + KPI");
+    {
+        LaneId lane;
+        auto sim = makeSingleLaneSim(2000, Speed::kmh(50), Handedness::Right, &lane);
+        int detIdx = sim.addDetector(lane, 500.0);
+        AgentSpec spec;
+        spec.characteristics = carCharacteristics();
+        spec.lane = lane; spec.s = 10; spec.speed = Speed{10};
+        spec.desiredSpeedOverride = Speed{10};
+        auto id = sim.addAgent(spec);
+        CHECK(id.has_value(), "KPI car spawns");
+        sim.runUntil(210.0);
+        CHECK(sim.findAgent(*id) == nullptr, "KPI car finished the 2000 m lane");
+        auto& det = sim.detectors()[detIdx];
+        CHECK(det.count == 1, "detector counted the single passage");
+        CHECK_APPROX(det.meanSpeedKmh(), 36.0, 1.0, "detector mean speed == constant 10 m/s");
+        CHECK_APPROX(det.harmonicMeanSpeedKmh(), 36.0, 1.0, "harmonic mean equals mean at constant speed");
+        CHECK(det.occupancy(sim.time()) > 0.001 && det.occupancy(sim.time()) < 0.02,
+              "detector occupancy small positive for one fast passage");
+        auto& st = sim.stats();
+        CHECK(st.finished == 1, "one finished trip");
+        CHECK_APPROX(st.meanTripLength(), 1990.0, 8.0, "mean trip length == travelled distance");
+        CHECK(st.meanTravelTime() > 195.0 && st.meanTravelTime() < 205.0, "mean travel time ~199 s at 10 m/s");
+        CHECK(std::fabs(st.meanDelay()) < 2.0, "delay ~0 at desired speed");
+        CHECK(st.meanStopsPerTrip() == 0.0, "no stops at constant speed");
+        CHECK(st.safetyInterventions == 0, "no safety interventions KPI run");
+    }
+    {
+        // Stop + delay KPI: hold at a red light, then release.
+        LaneId lane;
+        auto sim = makeSingleLaneSim(3000, Speed::kmh(80), Handedness::Right, &lane);
+        TrafficLight light;
+        light.id = "tl"; light.lane = lane; light.s = 500;
+        light.manualColor = TrafficLightColor::Red;
+        int li = sim.addTrafficLight(light);
+        AgentSpec spec;
+        spec.characteristics = carCharacteristics();
+        spec.lane = lane; spec.s = 100; spec.speed = Speed{15};
+        auto id = sim.addAgent(spec);
+        CHECK(id.has_value(), "delay car spawns");
+        sim.runSteps(160); // 80 s at red
+        auto* a = sim.findAgent(*id);
+        CHECK(a && a->speed.si() < 0.1 && a->stopEvents >= 1, "car stopped once at red (stopEvents>=1)");
+        sim.setTrafficLightManualColor(li, TrafficLightColor::Green);
+        sim.runUntil(400.0);
+        CHECK(sim.findAgent(*id) == nullptr, "delay car finishes after green");
+        CHECK(sim.stats().meanStopsPerTrip() >= 1.0, "mean stops per trip >= 1");
+        CHECK(sim.stats().meanDelay() > 5.0, "mean delay positive after red-light stop");
+    }
+    section("M5: replication + warmup");
+    {
+        auto make = [](uint64_t seed) {
+            Network net("rep", Handedness::Right);
+            LaneId lane = straightLane(net, "r", 3000, Speed::kmh(100));
+            SimulationConfig cfg{};
+            Simulation sim(std::move(net), cfg, seed);
+            AgentSpec spec;
+            spec.characteristics = carCharacteristics();
+            spec.lane = lane; spec.s = 10; spec.speed = Speed{15};
+            sim.addAgent(spec);
+            Generator gen;
+            gen.lane = lane; gen.characteristics = carCharacteristics();
+            gen.meanHeadwaySec = 20.0; gen.spawnSpeedKmh = 60;
+            sim.addGenerator(gen);
+            return sim;
+        };
+        auto reps = runReplications(3, 100, 20.0, 100.0, make);
+        CHECK(reps.size() == 3, "three replications returned");
+        CHECK(reps[0].steps == 200, "warmup cleared: measured steps == run/dt");
+        auto reps2 = runReplications(3, 100, 20.0, 100.0, make);
+        bool identical = reps2.size() == 3;
+        for (std::size_t i = 0; i < 3 && i < reps.size(); ++i)
+            if (reps2[i].finished != reps[i].finished || reps2[i].totalTravelTime != reps[i].totalTravelTime) identical = false;
+        CHECK(identical, "replications reproducible for same base seed");
+    }
+    section("M7: C ABI id query + braking lights + ABI version");
+    {
+        CHECK(rdte_abi_version() == 2, "C ABI version 2");
+        rdte_sim* s = rdte_create(0.5, 0);
+        CHECK(s != nullptr, "C ABI create for id query");
+        int lane = rdte_add_straight_lane(s, "main", 0, 0, 3000, 0, 3.5, 100, allClassMask());
+        int64_t leader = rdte_spawn(s, lane, 300, 0, 0);
+        int64_t follower = rdte_spawn(s, lane, 150, 80, 0);
+        CHECK(leader > 0 && follower > 0, "C ABI spawns for braking query");
+        double ss = 0, vv = 0, wx = 0, wy = 0;
+        int lc = -1, cls = -1, brake = -1;
+        CHECK(rdte_agent_state_by_id(s, follower, &ss, &vv, &lc, &wx, &wy, &cls, &brake) == 1,
+              "id query finds follower");
+        CHECK(cls == 0 && lc == lane, "id query reports class and lane");
+        CHECK(ss > 140 && ss < 160, "id query reports position");
+        CHECK(rdte_agent_state_by_id(s, 424242, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) == 0,
+              "id query rejects unknown id");
+        bool sawBrake = false;
+        for (int i = 0; i < 40; ++i) {
+            rdte_step(s, 1);
+            int b = 0;
+            if (rdte_agent_state_by_id(s, follower, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &b) == 1 && b == 1)
+                sawBrake = true;
+        }
+        CHECK(sawBrake, "braking light state reported while braking for stopped leader");
+        // Van/emergency/moped classes reachable through the C ABI (0..8).
+        CHECK(rdte_spawn(s, lane, 2500, 50, 6) > 0, "C ABI spawn Van class 6");
+        CHECK(rdte_spawn(s, lane, 2600, 50, 9) == -1, "C ABI rejects class 9");
+        rdte_destroy(s);
+    }
+}
+
+// M2 evidence: projection-based neighbour mapping (not relative scaling) and
+// second-lane-changer gap acceptance in both Relaxed and Informed modes.
+static void testM2Perception() {
+    section("M2: projection mapping");
+    {
+        Polyline a({Vec2{0, 0}, Vec2{100, 0}});
+        Polyline b({Vec2{0, 3.5}, Vec2{50, 3.5}});
+        CHECK_APPROX(b.projectS(a.pointAt(25.0)), 25.0, 1e-9, "projection preserves longitudinal position");
+        CHECK_APPROX(b.projectS(a.pointAt(75.0)), 50.0, 1e-9,
+                     "projection clamps to target end (relative scaling would give 37.5)");
+        Polyline c({Vec2{0, 0}, Vec2{40, 0}, Vec2{40, 30}});
+        CHECK_APPROX(c.projectS(Vec2{40, 10}), 50.0, 1e-9, "projection onto bent lane by arc length");
+    }
+    section("M2: second-lane-changer gap acceptance");
+    auto runScenario = [](GapAcceptanceKind gapKind) {
+        Network net("secondlane", Handedness::Right);
+        auto road = buildTwoWayRoad(net, "hwy", {0, 0}, {4000, 0}, 3, 3.5, Speed::kmh(100));
+        LaneId slowLane = kNoLane, midLane = kNoLane, fastLane = kNoLane;
+        for (auto id : road.aToB) {
+            int idx = net.lanesFromSlowSide(id);
+            if (idx == 0) slowLane = id;
+            else if (idx == 1) midLane = id;
+            else fastLane = id;
+        }
+        SimulationConfig cfg{};
+        cfg.following.gapAcceptance = gapKind;
+        Simulation sim(std::move(net), cfg, 13);
+        AgentSpec truck;
+        truck.characteristics = truckCharacteristics();
+        truck.lane = slowLane; truck.s = 800; truck.speed = Speed::kmh(60);
+        truck.desiredSpeedOverride = Speed::kmh(60);
+        sim.addAgent(truck);
+        AgentSpec changer;
+        changer.characteristics = carCharacteristics();
+        changer.lane = fastLane; changer.s = 700; changer.speed = Speed::kmh(60);
+        auto changerId = sim.addAgent(changer);
+        sim.step(); // changer initiates its return (slow-side) lane change
+        auto* ch = changerId ? sim.findAgent(*changerId) : nullptr;
+        bool changerChanging = ch && ch->changingLane && ch->laneChangeTarget == midLane;
+        AgentSpec ego;
+        ego.characteristics = carCharacteristics();
+        ego.lane = slowLane; ego.s = 660; ego.speed = Speed::kmh(100);
+        auto egoId = sim.addAgent(ego);
+        bool egoInitiatedEarly = false;
+        for (int step = 0; step < 3; ++step) {
+            sim.step();
+            auto* e = egoId ? sim.findAgent(*egoId) : nullptr;
+            if (e && e->changingLane) egoInitiatedEarly = true;
+        }
+        bool clean = sim.stats().safetyInterventions == 0;
+        return std::pair<bool, bool>{changerChanging && !egoInitiatedEarly && clean, changerChanging};
+    };
+    auto relaxed = runScenario(GapAcceptanceKind::Relaxed);
+    CHECK(relaxed.second, "second-lane changer is changing into the middle lane");
+    CHECK(relaxed.first, "RELAXED: ego does not initiate beside second-lane changer with unsafe gap");
+    auto informed = runScenario(GapAcceptanceKind::Informed);
+    CHECK(informed.first, "INFORMED: ego does not initiate beside second-lane changer with unsafe gap");
+}
+
 int main() {
     testUnitsGeometry();
     testCarFollowing();
@@ -1175,6 +1652,9 @@ int main() {
     testStressJunction();
     testRouting();
     testCApi();
+    testM1Semantics();
+    testM4M5();
+    testM2Perception();
     std::printf("rdte_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -64,9 +64,12 @@ enum class GtuClass : int {
     Motorcycle = 3,
     Bicycle = 4,
     Pedestrian = 5,
+    Van = 6,
+    Emergency = 7,
+    Moped = 8,
 };
 inline constexpr uint32_t classMask(GtuClass c) { return 1u << static_cast<int>(c); }
-inline constexpr uint32_t allClassMask() { return (1u << 6) - 1u; }
+inline constexpr uint32_t allClassMask() { return (1u << 9) - 1u; }
 inline const char* gtuClassName(GtuClass c) {
     switch (c) {
         case GtuClass::Car: return "Car";
@@ -75,11 +78,15 @@ inline const char* gtuClassName(GtuClass c) {
         case GtuClass::Motorcycle: return "Motorcycle";
         case GtuClass::Bicycle: return "Bicycle";
         case GtuClass::Pedestrian: return "Pedestrian";
+        case GtuClass::Van: return "Van";
+        case GtuClass::Emergency: return "Emergency";
+        case GtuClass::Moped: return "Moped";
     }
     return "?";
 }
 inline bool isMotorVehicle(GtuClass c) {
-    return c == GtuClass::Car || c == GtuClass::Bus || c == GtuClass::Truck || c == GtuClass::Motorcycle;
+    return c == GtuClass::Car || c == GtuClass::Bus || c == GtuClass::Truck || c == GtuClass::Motorcycle ||
+           c == GtuClass::Van || c == GtuClass::Emergency || c == GtuClass::Moped;
 }
 
 struct VehicleCharacteristics {
@@ -175,6 +182,39 @@ inline VehicleCharacteristics pedestrianCharacteristics() {
     c.params.delta = 4.0;
     return c;
 }
+inline VehicleCharacteristics vanCharacteristics() {
+    // OTS DefaultsNl VAN template dims (5.0 x 2.4 @180 km/h); capability bounds
+    // and lane restriction are RDTE presets (van treated like a car/bus hybrid).
+    VehicleCharacteristics c;
+    c.cls = GtuClass::Van; c.length = Length{5.0}; c.width = Length{2.4};
+    c.maxSpeed = Speed::kmh(180); c.maxAcceleration = Acceleration{2.0}; c.minAcceleration = Acceleration{-5.5};
+    c.maxLanesFromSlowSide = 1; c.mayChangeLane = true;
+    c.params.a = Acceleration{1.1}; c.params.Tmax = Duration{1.4}; c.params.T = Duration{1.4};
+    return c;
+}
+inline VehicleCharacteristics emergencyCharacteristics() {
+    // OTS DefaultsNl EMERGENCY_VEHICLE template dims (5.0 x 2.55 @180 km/h);
+    // brisker defaults and soft-limit overspeed are RDTE presets.
+    VehicleCharacteristics c;
+    c.cls = GtuClass::Emergency; c.length = Length{5.0}; c.width = Length{2.55};
+    c.maxSpeed = Speed::kmh(180); c.maxAcceleration = Acceleration{3.0}; c.minAcceleration = Acceleration{-7.0};
+    c.maxLanesFromSlowSide = -1; c.mayChangeLane = true;
+    c.params.a = Acceleration{1.8}; c.params.b = Acceleration{2.5}; c.params.bCrit = Acceleration{5.0};
+    c.params.fSpeed = 1.2; c.params.fSpeedGtu = 1.2;
+    c.params.Tmax = Duration{1.0}; c.params.T = Duration{1.0};
+    return c;
+}
+inline VehicleCharacteristics mopedCharacteristics() {
+    // OTS DefaultsNl MOPED inherits the BICYCLE template (1.9 x 0.6 @35 km/h);
+    // motorised acceleration capability is an RDTE preset.
+    VehicleCharacteristics c;
+    c.cls = GtuClass::Moped; c.length = Length{1.9}; c.width = Length{0.6};
+    c.maxSpeed = Speed::kmh(35); c.maxAcceleration = Acceleration{1.5}; c.minAcceleration = Acceleration{-3.5};
+    c.maxLanesFromSlowSide = 0; c.mayChangeLane = false;
+    c.params.a = Acceleration{1.2}; c.params.b = Acceleration{1.8}; c.params.bCrit = Acceleration{2.8};
+    c.params.b0 = Acceleration{0.4}; c.params.s0 = Length{1.5}; c.params.Tmax = Duration{1.0}; c.params.T = Duration{1.0};
+    return c;
+}
 inline VehicleCharacteristics presetCharacteristics(GtuClass cls) {
     switch (cls) {
         case GtuClass::Car: return carCharacteristics();
@@ -183,6 +223,9 @@ inline VehicleCharacteristics presetCharacteristics(GtuClass cls) {
         case GtuClass::Motorcycle: return motorcycleCharacteristics();
         case GtuClass::Bicycle: return bicycleCharacteristics();
         case GtuClass::Pedestrian: return pedestrianCharacteristics();
+        case GtuClass::Van: return vanCharacteristics();
+        case GtuClass::Emergency: return emergencyCharacteristics();
+        case GtuClass::Moped: return mopedCharacteristics();
     }
     return carCharacteristics();
 }

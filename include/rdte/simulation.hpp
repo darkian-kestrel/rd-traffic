@@ -63,6 +63,10 @@ struct Agent {
     int64_t nextDecisionStep = 0;
     bool finished = false;
     double distanceTravelled = 0.0;
+    double spawnTime = 0.0;       // simulation time at addAgent
+    double freeFlowTime = 0.0;    // accumulated travel / desired-speed time (delay baseline)
+    uint64_t stopEvents = 0;      // RDTE stop count: speed crossings >=0.5 -> <0.5 m/s
+    bool brakingLights = false;   // OTS VehicleModel braking-light rule (last decided accel)
     uint64_t laneChangesCompleted = 0;
     std::map<int, ConflictWait> conflictWaits;
     // bus/kombi stop state
@@ -86,10 +90,25 @@ struct AgentSpec {
     std::string externalId;
 };
 
+enum class HeadwayDistribution { Exponential, Constant, Uniform, Triangular, LogNormal };
+
 struct Generator {
     LaneId lane = kNoLane;
     VehicleCharacteristics characteristics{};
     double meanHeadwaySec = 5.0;
+    // Headway distribution over this generator's own RNG stream. Exponential
+    // (default) uses meanHeadwaySec; Constant likewise; Uniform/Triangular use
+    // [headwayMinSec, headwayMaxSec] (mode = meanHeadwaySec clamped inside);
+    // LogNormal draws exp(N(mu,sigma)) with median meanHeadwaySec.
+    HeadwayDistribution headwayKind = HeadwayDistribution::Exponential;
+    double headwayMinSec = 1.0;
+    double headwayMaxSec = 10.0;
+    double headwaySigma = 0.5; // LogNormal sigma
+    // If > 0, each spawned agent's maxSpeed is drawn from a normal
+    // distribution (base characteristics speed, this std in km/h), truncated
+    // to [1 km/h, 2x base] — mirrors OTS template distributions such as the
+    // truck Normal(90, 2.5) km/h max speed.
+    double maxSpeedStdKmh = 0.0;
     double spawnSpeedKmh = 50.0;
     std::vector<LaneId> route;
     std::optional<LaneId> destinationLane;
@@ -114,6 +133,27 @@ struct Detector {
     double s = 0.0;
     uint64_t count = 0;
     uint32_t allowedClasses = allClassMask();
+    // Extended measurements (OTS LoopDetector analogues): passage speeds are
+    // sampled at the crossing step (post-integration speed); occupancy is the
+    // accumulated agent-time with the vehicle interval overlapping the zone
+    // [s, s+zoneLength] divided by elapsed time since creation.
+    double zoneLength = 4.0;
+    double createdAtTime = -1.0; // <0 until Simulation stamps it
+    double sumSpeed = 0.0;       // m/s over counted passages
+    double sumInvSpeed = 0.0;    // sum of 1/v over passages with v > 1e-6
+    uint64_t harmonicCount = 0;
+    double occupancyTime = 0.0;  // seconds of zone occupancy
+
+    [[nodiscard]] double meanSpeedKmh() const {
+        return count > 0 ? (sumSpeed / static_cast<double>(count)) * 3.6 : 0.0;
+    }
+    [[nodiscard]] double harmonicMeanSpeedKmh() const {
+        return harmonicCount > 0 ? (static_cast<double>(harmonicCount) / sumInvSpeed) * 3.6 : 0.0;
+    }
+    [[nodiscard]] double occupancy(double now) const {
+        double elapsed = createdAtTime >= 0 ? now - createdAtTime : 0.0;
+        return elapsed > 1e-9 ? occupancyTime / elapsed : 0.0;
+    }
 };
 
 struct SimulationStats {
@@ -123,6 +163,27 @@ struct SimulationStats {
     uint64_t safetyInterventions = 0;
     uint64_t generatorBlockedAttempts = 0;
     int64_t steps = 0;
+    // Completed-trip indicators accumulated when agents leave the network
+    // (finished==0 until then). Delay uses each agent's accumulated
+    // free-flow time (travel distance / desired speed) as its baseline.
+    double totalTravelTime = 0.0;
+    double totalFreeFlowTime = 0.0;
+    double totalDistanceTravelled = 0.0;
+    uint64_t totalStops = 0;
+
+    [[nodiscard]] double meanTravelTime() const {
+        return finished > 0 ? totalTravelTime / static_cast<double>(finished) : 0.0;
+    }
+    [[nodiscard]] double meanTripLength() const {
+        return finished > 0 ? totalDistanceTravelled / static_cast<double>(finished) : 0.0;
+    }
+    [[nodiscard]] double totalDelay() const { return totalTravelTime - totalFreeFlowTime; }
+    [[nodiscard]] double meanDelay() const {
+        return finished > 0 ? totalDelay() / static_cast<double>(finished) : 0.0;
+    }
+    [[nodiscard]] double meanStopsPerTrip() const {
+        return finished > 0 ? static_cast<double>(totalStops) / static_cast<double>(finished) : 0.0;
+    }
 };
 
 class Simulation {
@@ -169,6 +230,11 @@ public:
     void runSteps(int64_t n);
     void runUntil(double t);
 
+    // Resets SimulationStats (counters and completed-trip indicators) without
+    // touching agents, time or the internal step counter. Used between the
+    // warm-up and measurement phases of a replication.
+    void clearStatistics();
+
     [[nodiscard]] const Agent* findAgent(uint64_t id) const;
     [[nodiscard]] Vec2 agentWorldPosition(const Agent& agent) const;
     [[nodiscard]] Vec2 agentWorldPosition(uint64_t id) const;
@@ -212,6 +278,7 @@ private:
     SimulationStats stats_{};
     uint64_t nextAgentId_ = 1;
     uint64_t nextGeneratorStream_ = 1000;
+    int64_t stepCounter_ = 0; // monotonic step index (independent of stats_.steps)
     Vec2 focus_{};
     bool hasFocus_ = false;
 
@@ -231,5 +298,26 @@ private:
     void processGenerators();
     bool entryGapFree(const VehicleCharacteristics& c, LaneId lane, double frontS, double requiredGap) const;
 };
+
+// Replication helper (RDTE-native convention replacing DSOL replications):
+// for each replication r, `make(seed)` builds a fresh Simulation seeded with
+// `baseSeed + r`; the simulation is warmed up for warmupSec (statistics then
+// cleared), run for runSec, and its stats returned. Same inputs give
+// identical results (per-replication streams are independent).
+template <typename Factory>
+inline std::vector<SimulationStats> runReplications(int nReplications, uint64_t baseSeed, double warmupSec,
+                                                    double runSec, Factory&& make) {
+    std::vector<SimulationStats> out;
+    for (int r = 0; r < nReplications; ++r) {
+        Simulation sim = make(baseSeed + static_cast<uint64_t>(r));
+        if (warmupSec > 0) {
+            sim.runUntil(sim.time() + warmupSec);
+            sim.clearStatistics();
+        }
+        if (runSec > 0) sim.runUntil(sim.time() + runSec);
+        out.push_back(sim.stats());
+    }
+    return out;
+}
 
 } // namespace rdte

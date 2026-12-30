@@ -195,13 +195,50 @@ inline Acceleration followSingleLeader(const DriverParams& p, Speed speed, const
     std::span<const LeaderObs> span{&lead, 1};
     return followingAcceleration(p, speed, limits, maxVehicleSpeed, span, rel, cfg);
 }
+// Relaxation state transitions (OTS Relaxation.DYNAMIC / HeadwayRelaxation).
+// initDynamicRelaxation: k = max(kCur, min(kReq, 1)); claimed T=(1-k)*Tmax, kappa=k.
+inline RelaxationState initDynamicRelaxation(const RelaxationState& cur, const DriverParams& p, Speed egoSpeed,
+                                             double leaderDistance, Speed leaderSpeed) {
+    RelaxationState rel = cur;
+    double kReq = requiredRelaxationLevel(p, egoSpeed, leaderDistance, leaderSpeed, p.b);
+    rel.kappa = std::clamp(std::max(cur.kappa, std::min(kReq, 1.0)), 0.0, 1.0);
+    rel.T = Duration{(1.0 - rel.kappa) * p.Tmax.si()};
+    rel.initialized = true;
+    return rel;
+}
+// HeadwayRelaxation init: claimed T interpolated from the supplied lane-change
+// desire (leader DLC on NEW_LEADER, ego DLC on EGO_LANE_CHANGE in OTS).
+inline RelaxationState initHeadwayRelaxation(const RelaxationState& cur, const DriverParams& p, RelaxationKind kind,
+                                             double desire) {
+    RelaxationState rel = cur;
+    rel.T = interpolatedHeadway(p, kind, desire);
+    rel.kappa = p.kappa;
+    rel.initialized = true;
+    return rel;
+}
+// One relax() step (OTS Relaxation.*.relax): Dynamic decays claimed kappa by
+// (1-dt/tau) and moves T toward Tmax with ratio min(dt/tau,1); headway kinds
+// move T toward Tmax the same way. Caller decides *when* this runs (OTS: not
+// on steps where a lane change is initiated/continued).
+inline void relaxStep(RelaxationState& rel, const DriverParams& p, RelaxationKind kind, double dt) {
+    double ratio = std::min(1.0, dt / p.tau.si());
+    if (kind == RelaxationKind::Dynamic) {
+        rel.kappa = (1.0 - ratio) * rel.kappa;
+    }
+    rel.T = Duration{(1.0 - ratio) * rel.T.si() + ratio * p.Tmax.si()};
+}
+
 // Synchronization acceleration (OTS LmrsUtil.synchronizationAcceleration):
-// relaxed T only, kappa excluded (0) for Dynamic.
+// setRelaxation overrides T only; the claimed kappa is left in effect
+// (Relaxation.DYNAMIC.setRelaxation touches only ParameterTypes.T). Pass the
+// follower's claimed kappa (agent relaxation kappa under Dynamic, else the
+// base DriverParams kappa); claimedKappa < 0 selects the base param kappa.
 inline Acceleration synchronizationAcceleration(const DriverParams& p, Speed speed, const SpeedLimits& limits,
                                                 Speed maxVehicleSpeed, double distance, Speed leaderSpeed,
-                                                double relaxation, const CarFollowingConfig& cfg) {
+                                                double relaxation, const CarFollowingConfig& cfg,
+                                                double claimedKappa = -1.0) {
     Duration tRel = interpolatedHeadway(p, cfg.relaxation, relaxation);
-    double kappa = 0.0;
+    double kappa = claimedKappa >= 0.0 ? claimedKappa : p.kappa;
     Speed desired = desiredSpeedFromLimits(p, limits, maxVehicleSpeed, cfg.defaultNoLimitSpeedKmh);
     LeaderObs lead{distance, leaderSpeed, Length{0}, 0};
     std::span<const LeaderObs> span{&lead, 1};

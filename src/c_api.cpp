@@ -28,6 +28,7 @@ rdte_sim* rdte_create(double dt, int handedness) {
 }
 void rdte_destroy(rdte_sim* sim) { delete sim; }
 const char* rdte_version(void) { return RDTE_VERSION_STR; }
+int rdte_abi_version(void) { return 2; }
 double rdte_time(const rdte_sim* sim) { return sim ? sim->sim.time() : -1.0; }
 
 int rdte_add_straight_lane(rdte_sim* sim, const char* id, double x1, double y1, double x2, double y2,
@@ -62,7 +63,7 @@ int rdte_lane_right_neighbour(rdte_sim* sim, int lane, int neighbour) {
     return 1;
 }
 int64_t rdte_spawn(rdte_sim* sim, int lane, double s, double speedKmh, int gtuClass) {
-    if (!sim || gtuClass < 0 || gtuClass > 5) return -1;
+    if (!sim || gtuClass < 0 || gtuClass > 8) return -1;
     rdte::AgentSpec spec;
     spec.characteristics = rdte::presetCharacteristics(static_cast<rdte::GtuClass>(gtuClass));
     spec.lane = lane;
@@ -91,6 +92,27 @@ int rdte_agent_state(const rdte_sim* sim, int index, double* outS, double* outSp
         if (outWorldX) *outWorldX = p.x;
         if (outWorldY) *outWorldY = p.y;
     }
+    return 1;
+}
+int rdte_agent_state_by_id(const rdte_sim* sim, int64_t id, double* outS, double* outSpeedKmh,
+                           int* outLane, double* outWorldX, double* outWorldY,
+                           int* outClass, int* outBrakingLights) {
+    if (!sim) return 0;
+    const rdte::Agent* found = nullptr;
+    for (const auto& a : sim->sim.agents())
+        if (static_cast<int64_t>(a.id) == id) { found = &a; break; }
+    if (!found) return 0;
+    const rdte::Agent& a = *found;
+    if (outS) *outS = a.s;
+    if (outSpeedKmh) *outSpeedKmh = a.speed.kmh();
+    if (outLane) *outLane = static_cast<int>(a.lane);
+    if (outWorldX || outWorldY) {
+        rdte::Vec2 p = const_cast<rdte::Simulation&>(sim->sim).agentWorldPosition(a);
+        if (outWorldX) *outWorldX = p.x;
+        if (outWorldY) *outWorldY = p.y;
+    }
+    if (outClass) *outClass = static_cast<int>(a.cls());
+    if (outBrakingLights) *outBrakingLights = a.brakingLights ? 1 : 0;
     return 1;
 }
 

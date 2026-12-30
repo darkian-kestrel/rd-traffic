@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 namespace rdte {
@@ -76,6 +77,28 @@ public:
         Vec2 d = points_[lo + 1] - points_[lo];
         if (headingOut) *headingOut = d.lengthSquared() > 0 ? d.heading() : 0.0;
         return points_[lo] + d * f;
+    }
+    // Arc length of the closest point on the polyline to p (projection). Used
+    // to map a longitudinal position between neighbouring lanes by true
+    // geometry instead of relative arc-length scaling.
+    [[nodiscard]] double projectS(Vec2 p) const {
+        if (points_.empty()) return 0.0;
+        if (points_.size() == 1) return 0.0;
+        double bestDist2 = std::numeric_limits<double>::max();
+        double bestS = 0.0;
+        for (std::size_t i = 0; i + 1 < cumulative_.size(); ++i) {
+            Vec2 a = points_[i];
+            Vec2 d = points_[i + 1] - a;
+            double segLen2 = d.lengthSquared();
+            double f = segLen2 > 0 ? std::clamp((p - a).dot(d) / segLen2, 0.0, 1.0) : 0.0;
+            Vec2 c = a + d * f;
+            double dist2 = (p - c).lengthSquared();
+            if (dist2 < bestDist2) {
+                bestDist2 = dist2;
+                bestS = cumulative_[i] + f * (cumulative_[i + 1] - cumulative_[i]);
+            }
+        }
+        return bestS;
     }
     [[nodiscard]] double headingAt(double s) const {
         double h = 0.0;

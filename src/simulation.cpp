@@ -11,6 +11,31 @@ double smoothstep(double t) {
     t = clamp01(t);
     return t * t * (3.0 - 2.0 * t);
 }
+// Next inter-departure headway from a generator's own stream, per its
+// configured distribution. Floored at 0.01 s to keep departures well-formed.
+double drawHeadway(Generator& gen) {
+    double h = gen.meanHeadwaySec;
+    switch (gen.headwayKind) {
+        case HeadwayDistribution::Exponential:
+            h = gen.rng.exponential(std::max(0.01, gen.meanHeadwaySec));
+            break;
+        case HeadwayDistribution::Constant:
+            h = gen.meanHeadwaySec;
+            break;
+        case HeadwayDistribution::Uniform:
+            h = gen.rng.uniform(gen.headwayMinSec, gen.headwayMaxSec);
+            break;
+        case HeadwayDistribution::Triangular:
+            h = gen.rng.triangular(gen.headwayMinSec, gen.meanHeadwaySec, gen.headwayMaxSec);
+            break;
+        case HeadwayDistribution::LogNormal: {
+            double mu = std::log(std::max(0.01, gen.meanHeadwaySec));
+            h = gen.rng.logNormal(mu, std::max(0.0, gen.headwaySigma));
+            break;
+        }
+    }
+    return std::max(0.01, h);
+}
 } // namespace
 
 Simulation::Simulation(Network network, SimulationConfig config, uint64_t seed)
@@ -115,6 +140,7 @@ std::optional<uint64_t> Simulation::addAgent(const AgentSpec& spec) {
     int rp = routePositionOf(agent, spec.lane);
     agent.routeIndex = rp >= 0 ? static_cast<std::size_t>(rp) : 0;
     agent.desiredSpeedOverride = spec.desiredSpeedOverride;
+    agent.spawnTime = time_;
     agent.relaxation.T = spec.characteristics.params.T;
     agent.relaxation.kappa = spec.characteristics.params.kappa;
     agent.relaxation.initialized = false;
@@ -126,7 +152,7 @@ std::optional<uint64_t> Simulation::addAgent(const AgentSpec& spec) {
 int Simulation::addGenerator(Generator gen) {
     gen.rngStreamId = nextGeneratorStream_++;
     gen.rng.reseed(seed_, gen.rngStreamId);
-    gen.nextDepartureTime = time_ + gen.rng.exponential(std::max(0.01, gen.meanHeadwaySec));
+    gen.nextDepartureTime = time_ + drawHeadway(gen);
     generators_.push_back(std::move(gen));
     return static_cast<int>(generators_.size() - 1);
 }
@@ -140,9 +166,15 @@ int Simulation::addStopArea(StopArea stop) {
     return static_cast<int>(stops_.size() - 1);
 }
 int Simulation::addDetector(LaneId lane, double s, uint32_t allowedClasses) {
-    detectors_.push_back(Detector{lane, s, 0, allowedClasses});
+    Detector det;
+    det.lane = lane;
+    det.s = s;
+    det.allowedClasses = allowedClasses;
+    det.createdAtTime = time_;
+    detectors_.push_back(det);
     return static_cast<int>(detectors_.size() - 1);
 }
+void Simulation::clearStatistics() { stats_ = SimulationStats{}; }
 bool Simulation::setTrafficLightManualColor(int index, std::optional<TrafficLightColor> color) {
     if (index < 0 || index >= static_cast<int>(lights_.size())) return false;
     lights_[index].manualColor = color;
@@ -173,7 +205,7 @@ Vec2 Simulation::agentWorldPosition(const Agent& agent) const {
         auto* oLane = network_.lane(origin);
         Vec2 pTarget = centreOn(agent.laneChangeTarget, agent.s, len);
         if (tLane && oLane && oLane->length > 0) {
-            double mappedFront = agent.s / oLane->length * tLane->length;
+            double mappedFront = tLane->centreline.projectS(pOrigin);
             pTarget = centreOn(agent.laneChangeTarget, mappedFront, len);
         }
         double f = smoothstep(agent.laneChangeProgress);
@@ -222,6 +254,11 @@ void Simulation::processGenerators() {
         }
         AgentSpec spec;
         spec.characteristics = gen.characteristics;
+        if (gen.maxSpeedStdKmh > 0) {
+            double baseKmh = gen.characteristics.maxSpeed.kmh();
+            double drawn = gen.rng.truncatedNormal(baseKmh, gen.maxSpeedStdKmh, 1.0, 2.0 * baseKmh);
+            spec.characteristics.maxSpeed = Speed::kmh(drawn);
+        }
         spec.lane = gen.lane;
         spec.s = frontS;
         spec.speed = Speed::kmh(gen.spawnSpeedKmh);
@@ -229,7 +266,7 @@ void Simulation::processGenerators() {
         spec.destinationLane = gen.destinationLane;
         if (addAgent(spec)) {
             gen.spawned++;
-            gen.nextDepartureTime = time_ + gen.rng.exponential(std::max(0.01, gen.meanHeadwaySec));
+            gen.nextDepartureTime = time_ + drawHeadway(gen);
         } else {
             gen.blockedAttempts++;
             stats_.generatorBlockedAttempts++;
@@ -240,7 +277,7 @@ void Simulation::processGenerators() {
 
 void Simulation::step() {
     const double dt = config_.dt;
-    const int64_t stepIndex = stats_.steps;
+    const int64_t stepIndex = stepCounter_;
     processGenerators();
 
     const std::size_t nAgents = agents_.size();
@@ -285,10 +322,16 @@ void Simulation::step() {
         auto* l = network_.lane(id);
         return l ? l->length : 0.0;
     };
+    // Map a longitudinal position from one lane into a neighbouring lane by
+    // projecting the world point onto the target centreline (true geometry),
+    // rather than scaling by relative arc length (which distorts gaps when
+    // parallel lanes have different lengths).
     auto mappedS = [&](LaneId from, double s, LaneId to) {
-        double lf = laneLen(from), lt = laneLen(to);
-        if (lf <= 0) return s;
-        return s / lf * lt;
+        auto* fromLane = network_.lane(from);
+        auto* toLane = network_.lane(to);
+        if (!fromLane || !toLane) return s;
+        Vec2 p = fromLane->centreline.pointAt(std::clamp(s, 0.0, laneLen(from)));
+        return toLane->centreline.projectS(p);
     };
 
     // Leader chain: leaders along navigation path starting at (startLane, entryFrontS).
@@ -449,37 +492,41 @@ void Simulation::step() {
         auto& leaders = leadersBuf;
 
         // --- relaxation state update (Dynamic / Lmrs / Static) ---
+        // NEW_LEADER init happens here (OTS AbstractCarFollowingModel path);
+        // the relax() decay is deferred: OTS calls relax() only when no lane
+        // change was initiated/continued this step (LmrsUtil.determinePlan),
+        // and instead runs an EGO_LANE_CHANGE init against the target-lane
+        // leader. Headway kinds initialise from the leader's claimed
+        // lane-change desire (DLC), approximated by the leader's snapshot
+        // laneChangeDesire while changing, else its larger side desire.
+        bool relaxPending = false;
+        double initiatedDesire = 0.0;
+        LaneId initiatedTarget = kNoLane;
         {
             auto& rel = agent.relaxation;
             if (!leaders.empty() && leaders[0].distance > 0) {
                 if (rel.leaderId != leaders[0].id) {
                     if (config_.following.relaxation == RelaxationKind::Dynamic) {
-                        double kReq = requiredRelaxationLevel(params, me.speed, leaders[0].distance, leaders[0].speed, params.b);
-                        double k = std::min(kReq, 1.0);
-                        k = std::max(rel.kappa, k);
-                        rel.kappa = clamp01(k);
-                        rel.T = Duration{(1.0 - rel.kappa) * params.Tmax.si()};
+                        rel = initDynamicRelaxation(rel, params, me.speed, leaders[0].distance, leaders[0].speed);
                     } else {
-                        // HeadwayRelaxation init on NEW_LEADER uses leader's lane-change desire (DLC ~ 0 here).
-                        rel.T = interpolatedHeadway(params, config_.following.relaxation, 0.0);
-                        rel.kappa = params.kappa;
+                        double leaderDlc = 0.0;
+                        for (const auto& sn : snap) {
+                            if (sn.id == leaders[0].id) {
+                                leaderDlc = sn.changingLane ? sn.laneChangeDesire
+                                                            : std::max(sn.desireLeft, sn.desireRight);
+                                break;
+                            }
+                        }
+                        rel = initHeadwayRelaxation(rel, params, config_.following.relaxation, leaderDlc);
                     }
                     rel.leaderId = leaders[0].id;
-                    rel.initialized = true;
                 } else {
-                    double ratio = std::min(1.0, dt / params.tau.si());
-                    if (config_.following.relaxation == RelaxationKind::Dynamic) {
-                        rel.kappa = (1.0 - ratio) * rel.kappa;
-                    }
-                    rel.T = Duration{(1.0 - ratio) * rel.T.si() + ratio * params.Tmax.si()};
+                    relaxPending = true;
                 }
             } else {
                 rel.leaderId = 0;
                 rel.initialized = false;
-                // relax back toward normal while free
-                double ratio = std::min(1.0, dt / params.tau.si());
-                rel.kappa = (1.0 - ratio) * rel.kappa;
-                rel.T = Duration{(1.0 - ratio) * rel.T.si() + ratio * params.Tmax.si()};
+                relaxPending = true;
             }
         }
 
@@ -832,12 +879,13 @@ void Simulation::step() {
                     if (!ch.changingLane || ch.laneChangeTarget != me.lane) continue;
                     if (ch.laneChangeDesire < params.dCoop) continue;
                     double mappedFront = mappedS(adj, ch.s, me.lane);
-                    double changerRear = mappedFront - ch.length.si() * (laneLen(me.lane) > 0 && laneLen(adj) > 0 ? laneLen(me.lane) / laneLen(adj) : 1.0);
+                    double changerRear = mappedS(adj, ch.s - ch.length.si(), me.lane);
                     double gap = changerRear - me.s;
                     if (gap > -ch.length.si() && gap < perceptionCap) {
-                        Acceleration aCourtesy = synchronizationAcceleration(params, me.speed, limits,
-                                                                           vehMax, std::max(0.05, gap),
-                                                                           ch.speed, ch.laneChangeDesire, config_.following);
+                        Acceleration aCourtesy = synchronizationAcceleration(
+                            params, me.speed, limits, vehMax, std::max(0.05, gap), ch.speed, ch.laneChangeDesire,
+                            config_.following,
+                            config_.following.relaxation == RelaxationKind::Dynamic ? agent.relaxation.kappa : params.kappa);
                         if (aCourtesy.si() < a.si()) a = aCourtesy;
                     }
                 }
@@ -923,12 +971,65 @@ void Simulation::step() {
         agent.desireLeft = desireByDir[0];
         agent.desireRight = desireByDir[1];
 
+        // Second-lane-changer gap check (OTS GapAcceptance RELAXED/INFORMED):
+        // leaders in the lane beyond the target that are changing into the
+        // target lane, within the range of the first target-lane leader, must
+        // leave a safe gap for ego following them. Returns false to reject.
+        auto secondLaneGapAccept = [&](LaneId targetLane, LateralDirection dir_, double egoFrontMapped,
+                                       double desire_) -> bool {
+            auto& secondNeigh = network_.neighbours(targetLane, dir_);
+            if (secondNeigh.empty()) return true;
+            LaneId second = secondNeigh.front();
+            if (second < 0 || static_cast<std::size_t>(second) >= occ.size()) return true;
+            double range = std::numeric_limits<double>::infinity();
+            leaderChain(static_cast<int>(i), targetLane, egoFrontMapped, perceptionCap, 1, false, tmpLeadersBuf);
+            if (!tmpLeadersBuf.empty()) range = tmpLeadersBuf[0].distance;
+            const bool relaxed = config_.following.gapAcceptance == GapAcceptanceKind::Relaxed &&
+                                 config_.following.relaxation == RelaxationKind::Dynamic;
+            for (int idx : occ[second]) {
+                const Snapshot& ch = snap[idx];
+                if (ch.id == me.id) continue;
+                double chFront = mappedS(second, ch.s, targetLane);
+                if (chFront <= egoFrontMapped) continue; // not a leader for ego
+                double gap = mappedS(second, ch.s - ch.length.si(), targetLane) - egoFrontMapped;
+                if (gap > range) break;
+                if (!ch.changingLane || ch.laneChangeTarget != targetLane ||
+                    ch.laneChangeDirection != opposite(dir_))
+                    continue;
+                // First relevant second-lane changer decides (OTS loop semantics).
+                if (relaxed) {
+                    return isSafeGap(params, me.speed, gap, ch.speed, clamp01(desire_));
+                }
+                LeaderObs lead{gap, ch.speed, Length{0}, ch.id};
+                std::span<const LeaderObs> sp{&lead, 1};
+                Acceleration aFollow = followingAcceleration(params, me.speed, limits, vehMax, sp,
+                                                             agent.relaxation, config_.following);
+                return aFollow.si() >= -params.b.si() * desire_;
+            }
+            return true;
+        };
+
         // --- lane change initiation / cancellation ---
         if (me.changingLane) {
+            // OTS continuation leniency: while already changing in this
+            // direction, LmrsUtil.acceptLaneChange evaluates the gap with
+            // consideredDesire = 1.0 (not the current directional desire), so
+            // a desire drop alone does not abort the manoeuvre. RDTE follows
+            // both lanes while changing, so the remaining pre-edge guards are
+            // the alongside veto and the (lenient, k=1) gap re-check.
+            agent.laneChangeDesire = 1.0;
             if (me.laneChangeProgress < 0.5 && me.laneChangeTarget != kNoLane) {
                 double mappedFront = mappedS(me.lane, me.s, me.laneChangeTarget);
                 if (alongsideInLane(static_cast<int>(i), me.laneChangeTarget, mappedFront)) {
                     dec.cancelLaneChange = true;
+                } else if (config_.following.gapAcceptance == GapAcceptanceKind::Relaxed &&
+                           config_.following.relaxation == RelaxationKind::Dynamic) {
+                    leaderChain(static_cast<int>(i), me.laneChangeTarget, mappedFront, perceptionCap, 1, false, tmpLeadersBuf);
+                    auto& tLeaders = tmpLeadersBuf;
+                    if (!tLeaders.empty() && !isSafeGap(params, me.speed, tLeaders[0].distance, tLeaders[0].speed, 1.0))
+                        dec.cancelLaneChange = true;
+                    else if (!secondLaneGapAccept(me.laneChangeTarget, me.laneChangeDirection, mappedFront, 1.0))
+                        dec.cancelLaneChange = true;
                 }
             }
         } else if (config_.laneChangingEnabled && agent.characteristics.mayChangeLane && me.cls != GtuClass::Pedestrian) {
@@ -966,28 +1067,61 @@ void Simulation::step() {
                     leaderChain(static_cast<int>(i), target, mappedFront, perceptionCap, 1, false, tmpLeadersBuf);
                     auto& tLeaders = tmpLeadersBuf;
                     if (me.speed.si() > 0 && !tLeaders.empty()) {
-                        Acceleration aEgo = synchronizationAcceleration(params, me.speed, limits, vehMax,
-                                                                      tLeaders[0].distance, tLeaders[0].speed, bestDesire,
-                                                                      config_.following);
+                        Acceleration aEgo = synchronizationAcceleration(
+                            params, me.speed, limits, vehMax, tLeaders[0].distance, tLeaders[0].speed, bestDesire,
+                            config_.following,
+                            config_.following.relaxation == RelaxationKind::Dynamic ? agent.relaxation.kappa : params.kappa);
                         if (aEgo.si() < threshold) accept = false;
                     }
                     if (accept) {
                         auto follower = followerInLane(static_cast<int>(i), target, mappedFront);
                         if (follower) {
                             const Agent& fol = agents_[follower->idx];
-                            Acceleration aFollow = synchronizationAcceleration(fol.characteristics.params, follower->speed,
-                                                                               speedLimitsFor(fol, target), fol.desiredSpeedOverride ? minSpeed(fol.characteristics.maxSpeed, *fol.desiredSpeedOverride) : fol.characteristics.maxSpeed,
-                                                                               follower->gap, me.speed, bestDesire, config_.following);
+                            Acceleration aFollow = synchronizationAcceleration(
+                                fol.characteristics.params, follower->speed, speedLimitsFor(fol, target),
+                                fol.desiredSpeedOverride ? minSpeed(fol.characteristics.maxSpeed, *fol.desiredSpeedOverride) : fol.characteristics.maxSpeed,
+                                follower->gap, me.speed, bestDesire, config_.following,
+                                config_.following.relaxation == RelaxationKind::Dynamic ? fol.relaxation.kappa : fol.characteristics.params.kappa);
                             if (aFollow.si() < threshold) accept = false;
                         }
                     }
                 }
+                if (accept) accept = secondLaneGapAccept(target, dir, mappedFront, bestDesire);
                 if (accept) {
                     dec.startLaneChange = true;
                     dec.startTarget = target;
                     dec.startDirection = dir;
                     dec.startDesire = bestDesire;
+                    initiatedDesire = bestDesire;
+                    initiatedTarget = target;
                 }
+            }
+        }
+
+        // Deferred relaxation step (see block above): skipped when a lane
+        // change was initiated or continued this step, in which case an
+        // EGO_LANE_CHANGE init runs against the target-lane leader (OTS).
+        {
+            auto& rel = agent.relaxation;
+            LaneId egoTarget = dec.startLaneChange ? initiatedTarget
+                                                   : (me.changingLane && !dec.cancelLaneChange ? me.laneChangeTarget : kNoLane);
+            double egoDesire = dec.startLaneChange ? initiatedDesire : me.laneChangeDesire;
+            if (egoTarget != kNoLane && egoTarget != me.lane) {
+                double mappedFront = mappedS(me.lane, me.s, egoTarget);
+                leaderChain(static_cast<int>(i), egoTarget, mappedFront, perceptionCap, 1, false, tmpLeadersBuf);
+                auto& tLeaders = tmpLeadersBuf;
+                if (config_.following.relaxation == RelaxationKind::Dynamic) {
+                    if (!tLeaders.empty() && tLeaders[0].distance > 0) {
+                        rel = initDynamicRelaxation(rel, params, me.speed, tLeaders[0].distance, tLeaders[0].speed);
+                        // OTS remembers the target leader as not-new.
+                        rel.leaderId = tLeaders[0].id;
+                    }
+                } else {
+                    rel = initHeadwayRelaxation(rel, params, config_.following.relaxation, egoDesire);
+                }
+            } else if (relaxPending) {
+                relaxStep(rel, params, config_.following.relaxation, dt);
+                if (rel.leaderId == 0) rel.initialized = false;
             }
         }
 
@@ -1030,6 +1164,11 @@ void Simulation::step() {
         }
         if (travel < 0) travel = 0;
         agent.distanceTravelled += travel;
+        {
+            double desiredNow = desiredSpeedInLane(agent, agent.lane).si();
+            if (desiredNow > 1e-6) agent.freeFlowTime += travel / desiredNow;
+        }
+        agent.brakingLights = brakingLightsOn(Speed{v}, accel);
 
         LaneId curLane = agent.lane;
         double curS = agent.s + travel;
@@ -1037,7 +1176,14 @@ void Simulation::step() {
 
         // detectors on booked lane before transitions
         for (auto& det : detectors_) {
-            if (det.lane == curLane && prevFront < det.s && curS >= det.s && (det.allowedClasses & classMask(agent.cls())) != 0) det.count++;
+            if (det.lane != curLane || (det.allowedClasses & classMask(agent.cls())) == 0) continue;
+            if (prevFront < det.s && curS >= det.s) {
+                det.count++;
+                det.sumSpeed += vNew;
+                if (vNew > 1e-6) { det.sumInvSpeed += 1.0 / vNew; det.harmonicCount++; }
+            }
+            double rearNow = curS - agent.characteristics.length.si();
+            if (rearNow < det.s + det.zoneLength && curS > det.s) det.occupancyTime += dt;
         }
 
         // lane-change progress + booking switch at edge (progress >= 0.5)
@@ -1095,6 +1241,8 @@ void Simulation::step() {
             if (rp >= 0) agent.routeIndex = static_cast<std::size_t>(rp);
         }
 
+        if (v >= 0.5 && vNew < 0.5) agent.stopEvents++;
+
         agent.lane = curLane;
         agent.s = std::max(0.0, curS);
         agent.speed = Speed{std::max(0.0, vNew)};
@@ -1126,12 +1274,20 @@ void Simulation::step() {
     }
 
     // --- remove finished ---
+    for (const auto& a : agents_) {
+        if (!a.finished) continue;
+        stats_.totalTravelTime += std::max(0.0, time_ - a.spawnTime);
+        stats_.totalFreeFlowTime += a.freeFlowTime;
+        stats_.totalDistanceTravelled += a.distanceTravelled;
+        stats_.totalStops += a.stopEvents;
+    }
     std::size_t before = agents_.size();
     agents_.erase(std::remove_if(agents_.begin(), agents_.end(), [](const Agent& a) { return a.finished; }), agents_.end());
     stats_.finished += (before - agents_.size());
 
     time_ += dt;
     stats_.steps++;
+    stepCounter_++;
 }
 
 void Simulation::runSteps(int64_t n) {
