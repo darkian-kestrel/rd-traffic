@@ -2,9 +2,9 @@
 
 ## Mission
 
-Continue building RDTE into a substantial, reusable, production-oriented native C++ microscopic traffic simulation engine, using the completed OTS coverage audit and roadmap as the authoritative record of what exists, what is missing, and how the remaining work relates.
+Bring RDTE all the way to **M7 — Godot adapter contract + adapter — complete**, satisfying the acceptance criteria and evidence requirements for every applicable roadmap milestone M1 through M7. The final target is M7, not merely the next milestone, a useful subset, a working core, or a collection of incremental edits.
 
-This is a **continuous implementation sprint**, not a phase plan. Work across the unfinished roadmap continuously for as long as the execution environment and model allowance permit. Do not stop at a milestone boundary, do not wait for a follow-up ticket, and do not interpret the roadmap's milestone headings as execution gates.
+This is a **continuous implementation sprint**, not a phase plan. M1–M7 are completion requirements and dependency references, not separately authorised phases. Work through the dependencies and keep progressing until the complete M7 target is met. Do not stop at a milestone boundary, do not wait for a follow-up ticket, and do not interpret the roadmap's milestone headings as execution gates.
 
 The purpose of the roadmap is to make progress measurable and resumable if OpenCode, GitHub Actions, model quota, or other infrastructure stops the run partway through. It is a progress map and dependency reference—not a sequence of separately authorised phases.
 
@@ -33,7 +33,7 @@ Use the local OTS source as the primary technical reference. Do not web-search o
 
 ## Non-negotiable execution model
 
-1. **Implement continuously.** Start from the actual repository state and continue making substantive engine improvements across the full unfinished roadmap. A milestone becoming complete is not a reason to stop or request another ticket.
+1. **Reach the final milestone.** The required destination is M7 complete, with M1–M6 prerequisites and acceptance evidence satisfied. Do not stop after M1, M2, M3, or any other intermediate milestone. A milestone becoming complete is a checkpoint, not a reason to stop or request another ticket.
 2. **Use dependencies to choose work, not phase gates.** Prefer work whose prerequisites are satisfied and whose completion unlocks other work. When one dependency blocks a task, move to another valuable, unblocked task elsewhere in the roadmap rather than idling or treating the blocked task as the end of the sprint.
 3. **Do not create a new phase plan.** Do not split this ticket into M1/M2/etc. execution phases, do not write a sequence of future tickets, and do not wait for a milestone-specific ticket. The existing roadmap headings are organisational labels only.
 4. **Keep the roadmap current as a progress map.** Update statuses and evidence when meaningful work is completed. Record partial implementation accurately. Preserve completed evidence. Never mark a capability complete merely because code exists or compiles.
@@ -141,9 +141,9 @@ If a platform, sanitizer or test cannot be run in the available environment, sta
 
 ## Definition of success for this run
 
-This ticket is not considered complete because one milestone is complete or because the code compiles. Success means the run has made the maximum technically responsible progress its time and model allowance permit, while leaving the repository in a coherent, tested, documented and resumable state.
+**The success condition is M7 complete.** Every applicable M1–M7 acceptance criterion must have implementation and recorded validation evidence. In particular, M7 requires the core-side stable ID-based API, braking/indicator state export, lifecycle and threading contract, ABI versioning, and a real consumer adapter integration or the exact alternative evidence allowed by the roadmap. The adapter must remain a consumer; Godot must not become a dependency of the core.
 
-The run may end because of quota, infrastructure, interruption or the execution limit. Do not artificially stop early. If interrupted, preserve all coherent work and leave the roadmap reflecting the actual state. If substantial work remains and the environment still permits progress, continue implementing rather than declaring the sprint complete.
+Do not declare the ticket complete because one or several milestones are complete, because the code compiles, because tests pass for only the implemented subset, or because the remaining work appears to be a few edits. Continue until M7's acceptance criteria are actually met. The run may stop before that only when a hard execution limit, exhausted model quota, infrastructure failure or external interruption makes further work impossible. In that case, report the precise blocker and leave the roadmap accurately reflecting the remaining work; never relabel an incomplete result as success.
 
 ## Repository and publication rules
 
