@@ -112,7 +112,15 @@ jobs:
 
           This ticket supersedes the one-time audit ticket as the active engineering instruction. Ticket 001 is complete and remains historical audit provenance; do not rerun or append to it. Read the audit and roadmap as the authoritative progress baseline, then implement continuously across unfinished work.
 
-          The roadmap is a progress map and dependency reference only. Its milestone headings are not phases, execution gates, sprint boundaries or stop conditions. Do not stop when one milestone is complete, do not create a phase sequence or follow-up ticket queue, and do not wait for another ticket. When a dependency blocks one item, continue with other valuable unblocked work.
+          ## Mandatory terminal objective: M7
+
+          The required destination is **M7 — Godot adapter contract + adapter — COMPLETE**, with every applicable M1–M7 acceptance criterion implemented and supported by recorded validation evidence. M7 is the final milestone in ROADMAP.md. Do not stop at the next milestone, at a partial subsystem, at a compiling core, or after making only a few convenient edits.
+
+          Milestones are dependency-ordered completion requirements, not phase gates. Work through their dependencies continuously. Finish M1 correctness and evidence, M2 tactical fidelity, M3 network import, M4 demand/fleet/PT, M5 measurement/KPI, M6 robustness/portability, and finally M7's complete core contract and consumer adapter. If an item is blocked, continue other unblocked roadmap work, then return to it. Do not create a new phase plan, follow-up ticket queue, or wait for another ticket.
+
+          M7 is not complete until its actual acceptance criteria are satisfied: stable ID-based agent state access; braking/indicator state export; stable network IDs; documented and tested lifecycle/threading; versioned C ABI; and a working Godot consumer adapter integration or the exact headless ABI/example evidence permitted by ROADMAP.md. Keep Godot outside the core. If the adapter is implemented as a separate component or repository, keep the boundary clean and provide reproducible integration evidence from this repository; do not silently omit it.
+
+          The roadmap remains a progress map and dependency reference. Update each milestone's status and evidence accurately as it is completed. Never mark a milestone complete based on code presence or compilation alone.
 
           Follow the sprint ticket's validation, documentation, roadmap-maintenance and repository publication constraints. Do not web-search or browse external sites; use the local OTS checkout and repository evidence only.
 
@@ -154,7 +162,7 @@ jobs:
           - Review the repository diff before finishing; exclude build products, temporary downloads, caches and generated files unless they are intentional, reproducible project artifacts.
           - Keep the repository's documentation and build instructions aligned with the implementation.
 
-          Start now. Work continuously and make substantive progress for as long as the execution and model allowance permit.
+          Start now. The run's completion target is M7, not maximum progress toward an unspecified future continuation. Keep implementing and validating until M7 is genuinely complete. Stop earlier only if a hard Actions limit, exhausted model quota, infrastructure failure or external interruption prevents further execution. If stopped early, preserve all coherent work, publish the partial result, and state exactly which M7 acceptance criteria remain unmet. Never call an incomplete run complete.
           PROMPT
 
           # The workflow reserves time after this step for cleanup and publication.
