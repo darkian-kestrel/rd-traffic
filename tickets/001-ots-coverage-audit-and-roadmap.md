@@ -256,18 +256,17 @@ A successful ticket must satisfy all of the following:
 9. No runtime source, public API, dependency or build behaviour changed.
 10. The report records uncertainty honestly and does not infer equivalence from passing tests alone.
 
-## Checkpoint strategy
+## Publication and interruption strategy
 
-This workflow supports local checkpoint commits and periodic publication by the runner. Create coherent local commits after substantial documentation milestones, for example:
+The current workflow owns Git publication. Do not create commits or push directly; leave the completed and partially completed work in the worktree for the workflow's final publication step. Do not commit temporary workflow-generated files such as `opencode.jsonc`.
 
+Organise the work into internally consistent documentation milestones so the final worktree remains reviewable:
 1. Audit inventory and baseline evidence.
 2. Coverage matrix and semantic comparisons.
 3. Test/dependency audit and roadmap.
 4. Final cross-check and documentation corrections.
 
-Do not push directly. Do not commit temporary workflow-generated files such as `opencode.jsonc`. Keep every checkpoint internally coherent; do not checkpoint half-written CSV/Markdown.
-
-If time or model quota is exhausted, the repository must still contain the best completed, internally consistent audit sections and an updated roadmap that clearly marks incomplete areas as pending. Do not mark the ticket complete unless the quality bar above is met.
+If time or model quota is exhausted and OpenCode exits normally, the workflow should publish the accumulated worktree. If the runner itself is terminated before publication, no workflow can guarantee recovery of uncommitted runner-local files; therefore prioritise writing coherent durable report sections and updating the roadmap as soon as each major section is complete. Clearly mark incomplete areas as pending. Do not mark the ticket complete unless the quality bar above is met.
 
 ## Final report
 
