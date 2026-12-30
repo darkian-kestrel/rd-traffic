@@ -8,7 +8,7 @@ The project aims to bring established traffic-flow research and microscopic simu
 
 Rather than mechanically porting an existing Java framework, the engine reimplements relevant simulation concepts and algorithms using native C++ architecture, with an emphasis on performance, deterministic execution, extensibility and integration flexibility.
 
-> **Development status:** Working native core implemented and tested (see "Implemented" below). The simulation core is C++20 with no third-party dependencies: directed lane networks with junctions, roundabouts and pedestrian crossings; IDM/IDM+ car following with LMRS-style relaxation, gap acceptance and lane changing; traffic lights and priority conflicts; six road-user classes; deterministic fixed-step simulation with fidelity levels; and a narrow C ABI for bindings. Left-hand traffic is exercised by the test suite alongside right-hand traffic.
+> **Development status:** Working native core implemented and tested (see "Implemented" below). The simulation core is C++20 with no third-party dependencies: directed lane networks with junctions, roundabouts and pedestrian crossings; IDM/IDM+ car following with LMRS-style relaxation, gap acceptance and lane changing; traffic lights and priority conflicts; six road-user classes; deterministic fixed-step simulation with fidelity levels; and a narrow C ABI for bindings. Left-hand traffic is exercised by the test suite alongside right-hand traffic. **Coverage audit (ticket 001):** RDTE is *not* an OTS port — see [`docs/audits/OTS_COVERAGE_AUDIT.md`](docs/audits/OTS_COVERAGE_AUDIT.md), the coverage matrix, and [`ROADMAP.md`](ROADMAP.md) for exactly what matches OTS, what is partial/omitted, and what comes next.
 
 ---
 
@@ -245,7 +245,8 @@ Design documentation: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md),
   pedestrian crossings. Handedness (left/right) is network configuration.
 - Behaviour: IDM / IDM+ / IDM+multi car following with OTS defaults;
   dynamic/LMRS/static headway relaxation; relaxed and informed gap
-  acceptance; route/speed/stay-on-slow-lane lane-change incentives with
+  acceptance (second-lane-changer term not yet implemented — see audit);
+  route/speed/stay-on-slow-lane lane-change incentives with
   courtesy braking; speed-limit transitions; traffic-light stopping
   (incl. yellow dilemma rule); yield/stop/all-stop conflict handling with
   junction-box entry discipline; bus/kombi stops with dwell times.

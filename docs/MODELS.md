@@ -80,7 +80,10 @@ Three modes mirroring OTS `Relaxation` (`Dynamic` default, `Lmrs`, `Static`):
 - **Informed**: threshold `−b·desire`; the ego's synchronization acceleration
   to the target leader and the follower's synchronization acceleration to
   the ego must both be ≥ threshold (synchronization = car following with
-  relaxed T and κ=0, as in OTS `LmrsUtil`).
+  relaxed T). Deviation found by the coverage audit: RDTE forces κ=0
+  under Dynamic relaxation, whereas OTS `LmrsUtil.synchronizationAcceleration`
+  only overrides T and leaves the claimed κ in effect — see
+  `docs/audits/OTS_COVERAGE_AUDIT.md` matrix E5 and ROADMAP M1.
 
 ## Accelerations composed per step
 
@@ -97,8 +100,12 @@ The tactical acceleration is the minimum of:
   lane changer with desire ≥ `dCoop` whose rear is ahead of them.
 
 The result is bounded by vehicle capability (`maxAcceleration`/
-`minAcceleration`, OTS `VehicleModel.MINMAX`). Braking-light state follows
-the OTS empirical rule.
+`minAcceleration`). Note (audit finding): OTS `VehicleModel.MINMAX`
+exists but has no call site in OTS's LMRS flow (effective OTS bound is
+only a −100 m/s² plan clamp), so RDTE's always-bound behaviour is a
+deliberate game-engine deviation, not OTS-effective semantics — see
+audit matrix B3. The braking-light empirical rule is implemented as a
+utility (`brakingLightsOn`) but is not yet wired into agent state.
 
 ## Lane-change incentives (LMRS-inspired, simplified)
 
@@ -127,10 +134,12 @@ low-speed variant is a candidate refinement.
 
 ## Vehicle classes
 
-Presets (dimensions/max speeds from OTS `DefaultsNl`):
-car 4.19×1.7 m @180 km/h, truck 12×2.55 @90, bus 12×2.55 @100,
-kombi (minibus) 5.8×2.0 @140, motorcycle 2.1×0.7 @180,
-bicycle 1.9×0.6 @35, pedestrian 0.5×0.5 @6 km/h.
+Presets (dimensions/max speeds follow OTS `DefaultsNl` constants where
+they exist): car 4.19×1.7 m @180 km/h, truck 12×2.55 @90 (OTS uses a
+Normal(90, 2.5) distribution; RDTE uses a constant plus type limit),
+bus 12×2.55 @100, motorcycle 2.1×0.7 @180, bicycle 1.9×0.6 @35.
+Kombi (5.8×2.0 @140) and pedestrian (0.5×0.5 @6 km/h) are RDTE presets:
+`DefaultsNl` defines **no** pedestrian template (see audit matrix B2).
 Acceleration capability bounds and per-class behaviour tweaks are RDTE
 presets (documented in `driver_params.hpp`), not OTS values.
 Pedestrians and bicycles use the same following machinery with their own

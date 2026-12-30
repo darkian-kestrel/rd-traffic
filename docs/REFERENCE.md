@@ -24,7 +24,7 @@ values were studied and independently reimplemented in C++.
 | `ots-core` definitions (`DefaultsNl`) | vehicle dimensions/max speeds per class |
 | `ots-road` `VehicleModel` | min/max acceleration bounding, braking-light rule |
 | `ots-road` `LaneBookkeeping` | bookkeeping policies (we use edge-at-½; see MODELS.md) |
-| tests (`CarTest`, `LaneTest`, …) | scenario shapes and sanity expectations (re-expressed natively) |
+| tests (`CarTest`, `LaneTest`, …) | scenario shapes and sanity expectations (re-expressed natively). Note (audit): OTS has no `IdmTest` and no golden outputs; RDTE's analytic IDM tests are stronger than OTS's own following tests |
 
 ## Infrastructure deliberately replaced
 
@@ -41,6 +41,11 @@ values were studied and independently reimplemented in C++.
   native builders + C ABI are the integration surface for now.
 - **OTS right-hand traffic assumptions** → `Handedness` configuration
   (slow/overtaking side, uncontrolled priority side, roundabout direction).
+  Audit refinement: OTS does declare a per-link `LaneKeepingPolicy`
+  (KEEPLEFT via Java/XML/OpenDRIVE `rule="LHT"`), but nothing in the
+  audited checkout reads it, and `DefaultConflictRule` hardcodes
+  priority-to-the-right — so RDTE's operational LHT exceeds OTS.
+  Full evidence: `docs/audits/OTS_COVERAGE_AUDIT.md` (ticket 001).
 
 ## Licensing
 

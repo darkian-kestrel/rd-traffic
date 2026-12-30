@@ -26,9 +26,11 @@ Design points that matter at scale:
 - Lane occupancy lists are kept sorted; leader/follower/alongside lookups
   binary-search them (an earlier linear-scan version was O(n²) on long
   lanes and ~3× slower on the 2,000-car highway bench — fixed).
-- Per-step scratch buffers (snapshot, occupancy, decisions, leader lists)
-  are reused across steps; no per-step allocations in the hot loop except
-  agents spawning/finishing.
+- Per-step scratch buffers (snapshot, occupancy, decisions) are reused
+  across steps. Qualifications from the coverage audit: the safety clamp
+  rebuilds its occupancy vectors each step, and leader-search buffers are
+  per-step locals — so "no per-step allocations" overstates it. No
+  profiler evidence is recorded in-repo yet (ROADMAP M6).
 - Conflict evaluation is gated to 150 m along-path distance and searches
   feeder-lane queues by binary search over the sorted occupancy lists.
 - Fidelity levels can reduce decision frequency and perception distance

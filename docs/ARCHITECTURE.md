@@ -45,8 +45,13 @@ matching the OTS default model step). The ordering inside a step is fixed:
    speed, length, class and lane-change state is taken; per-lane occupancy
    lists are built sorted by longitudinal position.
 3. **Decisions**: every agent decides acceleration and lane-change
-   initiation/cancellation *from the snapshot only*. Decisions are therefore
-   independent of agent iteration order (and could be parallelised).
+   initiation/cancellation *from the snapshot only*. Snapshot reads are
+   therefore independent of agent iteration order. Caveat (audit finding):
+   relaxation state and conflict-wait records are written during the
+   decision loop and read by later agents in the same step (all-stop
+   ordering), so full order-independence does not hold today — results
+   are deterministic under the fixed iteration order. See
+   `docs/audits/OTS_COVERAGE_AUDIT.md` §9 item 4.
 4. **Integration**: accelerations are integrated ballistically
    (`s += v·dt + ½·a·dt²`, clamped so speed cannot go negative within the
    step); lane-change progress advances (booking switches lane at progress
